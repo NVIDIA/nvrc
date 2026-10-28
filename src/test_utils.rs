@@ -96,6 +96,21 @@ fn require_root_impl(is_root: bool) {
     }
 }
 
+/// Adds a port to an InfiniBand device in the fake sysfs. Bit 10 of
+/// `cap_mask` disables the SM, and the GUID is the low 64 bits of GID 0.
+pub fn add_ib_port(f: &pcilibs_rs::testfs::Fake, ib: &str, port: u32, cap_mask: &str, gid: &str) {
+    let path = f
+        .sysfs
+        .infiniband()
+        .join(ib)
+        .join("ports")
+        .join(port.to_string());
+    std::fs::create_dir_all(path.join("gids")).unwrap();
+    std::fs::write(path.join("link_layer"), "InfiniBand\n").unwrap();
+    std::fs::write(path.join("cap_mask"), cap_mask).unwrap();
+    std::fs::write(path.join("gids/0"), gid).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

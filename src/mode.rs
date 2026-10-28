@@ -1,395 +1,261 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) NVIDIA CORPORATION
 
-//! Auto-detect NVRC mode from PCI hardware topology.
-//!
-//! Scans `/sys/bus/pci/devices` for NVIDIA GPUs, NVSwitches, and
-//! Mellanox CX7 bridge LPFs (SW_MNG marker in PCI VPD), to determine
-//! the correct operating mode and fabric manager configuration.
-//!
-//! NVL5 CX7 bridges expose 2 LPF (SW_MNG) + 2 FC PF per baseboard.
-//! VPD is read directly from PCI sysfs to avoid dependency on IB drivers.
+//! Selects what NVRC starts from the devices assigned to the VM, not from a
+//! fixed device count.
 
-use log::debug;
-use std::fs;
+use crate::macros::ResultExt;
+use crate::modprobe::NvLink;
+use log::{debug, info};
+use pcilibs_rs::{
+    nvlink::NVIDIA,
+    platform::{self, FabricInterface, Topology},
+    Sysfs,
+};
+use std::num::NonZeroUsize;
 
-const PCI_DEVICES: &str = "/sys/bus/pci/devices";
-
-/// Result of hardware topology detection.
-pub struct Detection {
-    /// Operating mode: "cpu", "gpu", "servicevm-nvl4", or "servicevm-nvl5"
-    pub mode: &'static str,
-    /// NVSwitch generation when present: "nvl4" or "nvl5"
-    pub nvswitch: Option<&'static str>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fabric {
+    DirectNvSwitch,
+    ConnectX,
 }
 
-/// Detect NVRC mode from real sysfs paths.
-pub fn detect() -> Detection {
-    detect_from(PCI_DEVICES)
+#[derive(Debug, PartialEq, Eq)]
+pub enum Mode {
+    Cpu,
+    Gpu {
+        fabric: Option<Fabric>,
+        /// NVIDIA GPUs assigned to this VM.
+        gpus: NonZeroUsize,
+    },
+    ServiceVm(Fabric),
 }
 
-fn detect_from(pci_path: &str) -> Detection {
-    let nvswitches = count_nvswitches_from(pci_path);
-    let gpus = count_gpus_from(pci_path);
-    let sw_mng = count_sw_mng_from(pci_path);
-
-    debug!(
-        "topology: {} GPU, {} NVSWITCH, {} PCI_SW_MNG",
-        gpus, nvswitches, sw_mng
-    );
-
-    match (nvswitches, gpus, sw_mng) {
-        (0, 0, 0) => {
-            debug!("mode: cpu");
-            Detection {
-                mode: "cpu",
-                nvswitch: None,
-            }
-        }
-        (0, _, 0) => {
-            debug!("mode: gpu {} GPU", gpus);
-            Detection {
-                mode: "gpu",
-                nvswitch: None,
-            }
-        }
-        (4, 8, 0) => {
-            debug!(
-                "mode: gpu FABRIC_MODE=0, {} GPU + {} NVSWITCH",
-                gpus, nvswitches
-            );
-            Detection {
-                mode: "gpu",
-                nvswitch: Some("nvl4"),
-            }
-        }
-        (4, 0, 0) => {
-            debug!("mode: servicevm-nvl4 FABRIC_MODE=1");
-            Detection {
-                mode: "servicevm-nvl4",
-                nvswitch: Some("nvl4"),
-            }
-        }
-        (0, 8, 4) => {
-            debug!(
-                "mode: gpu FABRIC_MODE=0, {} GPU + {} PCI_SW_MNG",
-                gpus, sw_mng
-            );
-            Detection {
-                mode: "gpu",
-                nvswitch: Some("nvl5"),
-            }
-        }
-        (0, 0, 4) => {
-            debug!("mode: servicevm-nvl5 FABRIC_MODE=1");
-            Detection {
-                mode: "servicevm-nvl5",
-                nvswitch: Some("nvl5"),
-            }
-        }
-        _ => {
-            panic!(
-                "unexpected topology: {} NVSWITCH, {} GPU, {} PCI_SW_MNG — cannot determine mode",
-                nvswitches, gpus, sw_mng
-            );
+impl Mode {
+    /// How nvidia.ko is loaded, or `None` when the mode does not use it. It
+    /// drives GPUs and direct NVSwitches; ConnectX management PFs use the RDMA
+    /// drivers. A single GPU with no fabric has no NVLink peer.
+    pub fn nvidia_driver(&self) -> Option<NvLink> {
+        match self {
+            Mode::Cpu | Mode::ServiceVm(Fabric::ConnectX) => None,
+            Mode::Gpu { fabric: None, gpus } if gpus.get() == 1 => Some(NvLink::Disabled),
+            Mode::Gpu { .. } | Mode::ServiceVm(Fabric::DirectNvSwitch) => Some(NvLink::Enabled),
         }
     }
 }
 
-fn count_nvswitches_from(pci_path: &str) -> usize {
-    let Ok(entries) = fs::read_dir(pci_path) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter(|e| {
-            let vendor = fs::read_to_string(e.path().join("vendor")).unwrap_or_default();
-            let class = fs::read_to_string(e.path().join("class")).unwrap_or_default();
-            vendor.trim() == "0x10de" && class.trim().starts_with("0x0680")
-        })
-        .count()
+/// Scans the VM's PCI devices once. Mode selection and the management port
+/// lookup both use the result.
+pub fn discover(sysfs: &Sysfs) -> Topology {
+    platform::discover_topology(sysfs).or_panic("discover PCI topology")
 }
 
-fn count_gpus_from(pci_path: &str) -> usize {
-    let Ok(entries) = fs::read_dir(pci_path) else {
-        return 0;
+pub fn select(topology: &Topology) -> Mode {
+    debug!("topology: {topology:?}");
+    let fabric = match topology.fabric_interface() {
+        FabricInterface::None => None,
+        FabricInterface::DirectNvSwitch => Some(Fabric::DirectNvSwitch),
+        FabricInterface::ConnectX => Some(Fabric::ConnectX),
+        FabricInterface::Mixed => panic!("mixed direct NVSwitch and ConnectX management topology"),
     };
-    entries
-        .flatten()
-        .filter(|e| {
-            let vendor = fs::read_to_string(e.path().join("vendor")).unwrap_or_default();
-            let class = fs::read_to_string(e.path().join("class")).unwrap_or_default();
-            vendor.trim() == "0x10de" && class.trim().starts_with("0x03")
-        })
-        .count()
+
+    let gpus = NonZeroUsize::new(topology.gpus_by_vendor(Some(NVIDIA)).count());
+    let mode = match (gpus, fabric) {
+        (None, None) => Mode::Cpu,
+        (None, Some(fabric)) => Mode::ServiceVm(fabric),
+        (Some(gpus), fabric) => Mode::Gpu { fabric, gpus },
+    };
+    info!("mode: {mode:?}");
+    mode
 }
 
-/// Count NVLink management NICs (SW_MNG marker in PCI VPD).
-/// Scans Mellanox (0x15b3) PCI devices and checks VPD directly,
-/// avoiding dependency on IB drivers being loaded.
-fn count_sw_mng_from(pci_path: &str) -> usize {
-    let Ok(entries) = fs::read_dir(pci_path) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter(|e| {
-            let vendor = fs::read_to_string(e.path().join("vendor")).unwrap_or_default();
-            if vendor.trim() != "0x15b3" {
-                return false;
-            }
-            fs::read(e.path().join("vpd"))
-                .map(|data| data.windows(6).any(|w| w == b"SW_MNG"))
-                .unwrap_or(false)
-        })
-        .count()
+/// The GUID of the port NVLSM and FM use: the first SM-enabled port of a
+/// management PF, ordered by PCI address and then port number. Call it after
+/// the RDMA drivers are loaded, because the ports do not exist before that.
+pub fn management_port_guid(topology: &Topology, sysfs: &Sysfs) -> String {
+    let ports = topology
+        .management_ports(sysfs)
+        .or_panic("discover NVLink management ports");
+    let port = ports
+        .first()
+        .expect("ConnectX fabric management requires an SM-enabled management port");
+    let guid = port.guid_string();
+    debug!(
+        "{} {} port {}: GUID {guid}",
+        port.pci_bdf, port.ib_device, port.port
+    );
+    guid
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::add_ib_port;
+    use pcilibs_rs::testfs::{fake, Fake};
+    use rstest::rstest;
     use std::fs;
-    use std::panic;
-    use tempfile::TempDir;
 
-    fn create_pci_device(dir: &TempDir, name: &str, vendor: &str, class: &str) {
-        let dev = dir.path().join(name);
-        fs::create_dir_all(&dev).unwrap();
-        fs::write(dev.join("vendor"), vendor).unwrap();
-        fs::write(dev.join("class"), class).unwrap();
+    fn detect(sysfs: &Sysfs) -> Mode {
+        select(&discover(sysfs))
     }
 
-    fn create_mlx_pci_device(dir: &TempDir, name: &str, vpd_content: &[u8]) {
-        let dev = dir.path().join(name);
-        fs::create_dir_all(&dev).unwrap();
-        fs::write(dev.join("vendor"), "0x15b3\n").unwrap();
-        fs::write(dev.join("vpd"), vpd_content).unwrap();
+    fn guid(f: &Fake) -> String {
+        management_port_guid(&discover(&f.sysfs), &f.sysfs)
     }
 
-    // --- NVSwitch counting ---
-
-    #[test]
-    fn test_count_nvswitches_single() {
-        let tmpdir = TempDir::new().unwrap();
-        create_pci_device(&tmpdir, "0000:00:00.0", "0x10de\n", "0x068000\n");
-        assert_eq!(count_nvswitches_from(tmpdir.path().to_str().unwrap()), 1);
-    }
-
-    #[test]
-    fn test_count_nvswitches_four() {
-        let tmpdir = TempDir::new().unwrap();
-        for i in 0..4 {
-            create_pci_device(
-                &tmpdir,
-                &format!("0000:0{}:00.0", i),
-                "0x10de\n",
-                "0x068000\n",
-            );
+    fn gpu(fabric: Option<Fabric>, gpus: usize) -> Mode {
+        Mode::Gpu {
+            fabric,
+            gpus: NonZeroUsize::new(gpus).unwrap(),
         }
-        assert_eq!(count_nvswitches_from(tmpdir.path().to_str().unwrap()), 4);
     }
 
-    #[test]
-    fn test_count_nvswitches_skips_gpus() {
-        let tmpdir = TempDir::new().unwrap();
-        create_pci_device(&tmpdir, "0000:00:00.0", "0x10de\n", "0x068000\n");
-        create_pci_device(&tmpdir, "0000:41:00.0", "0x10de\n", "0x030200\n");
-        assert_eq!(count_nvswitches_from(tmpdir.path().to_str().unwrap()), 1);
+    // Mode selection reads vendor and class only; the device IDs are examples.
+    fn add_gpu(f: &Fake, bdf: &str) {
+        f.add_pci_device(bdf, NVIDIA as u16, 0x2330, 0x030200, None);
     }
 
-    #[test]
-    fn test_count_nvswitches_skips_non_nvidia() {
-        let tmpdir = TempDir::new().unwrap();
-        create_pci_device(&tmpdir, "0000:00:00.0", "0x10de\n", "0x068000\n");
-        create_pci_device(&tmpdir, "0000:01:00.0", "0x8086\n", "0x068000\n");
-        assert_eq!(count_nvswitches_from(tmpdir.path().to_str().unwrap()), 1);
+    fn add_switch(f: &Fake, bdf: &str) {
+        f.add_pci_device(bdf, NVIDIA as u16, 0x22a3, 0x068000, None);
     }
 
-    #[test]
-    fn test_count_nvswitches_empty() {
-        let tmpdir = TempDir::new().unwrap();
-        assert_eq!(count_nvswitches_from(tmpdir.path().to_str().unwrap()), 0);
-    }
-
-    #[test]
-    fn test_count_nvswitches_nonexistent() {
-        assert_eq!(count_nvswitches_from("/nonexistent/path"), 0);
-    }
-
-    // --- GPU counting ---
-
-    #[test]
-    fn test_count_gpus_single() {
-        let tmpdir = TempDir::new().unwrap();
-        create_pci_device(&tmpdir, "0000:41:00.0", "0x10de\n", "0x030200\n");
-        assert_eq!(count_gpus_from(tmpdir.path().to_str().unwrap()), 1);
-    }
-
-    #[test]
-    fn test_count_gpus_multiple() {
-        let tmpdir = TempDir::new().unwrap();
-        for i in 0..8 {
-            create_pci_device(
-                &tmpdir,
-                &format!("0000:4{}:00.0", i),
-                "0x10de\n",
-                "0x030200\n",
-            );
+    #[rstest]
+    #[case(0, 0, 0, Mode::Cpu)]
+    #[case(1, 0, 0, gpu(None, 1))]
+    #[case(2, 0, 0, gpu(None, 2))]
+    #[case(8, 0, 0, gpu(None, 8))]
+    #[case(0, 4, 0, Mode::ServiceVm(Fabric::DirectNvSwitch))]
+    #[case(8, 4, 0, gpu(Some(Fabric::DirectNvSwitch), 8))]
+    #[case(0, 1, 0, Mode::ServiceVm(Fabric::DirectNvSwitch))]
+    #[case(1, 1, 0, gpu(Some(Fabric::DirectNvSwitch), 1))]
+    #[case(2, 2, 0, gpu(Some(Fabric::DirectNvSwitch), 2))]
+    #[case(0, 0, 1, Mode::ServiceVm(Fabric::ConnectX))]
+    #[case(0, 0, 2, Mode::ServiceVm(Fabric::ConnectX))]
+    #[case(0, 0, 4, Mode::ServiceVm(Fabric::ConnectX))]
+    #[case(0, 0, 6, Mode::ServiceVm(Fabric::ConnectX))]
+    #[case(8, 0, 2, gpu(Some(Fabric::ConnectX), 8))]
+    #[case(8, 0, 4, gpu(Some(Fabric::ConnectX), 8))]
+    #[case(1, 0, 1, gpu(Some(Fabric::ConnectX), 1))]
+    fn assigned_devices_select_the_mode(
+        #[case] gpus: usize,
+        #[case] switches: usize,
+        #[case] management_pfs: usize,
+        #[case] expected: Mode,
+    ) {
+        let f = fake();
+        for i in 0..gpus {
+            add_gpu(&f, &format!("0000:01:{i:02x}.0"));
         }
-        assert_eq!(count_gpus_from(tmpdir.path().to_str().unwrap()), 8);
-    }
-
-    #[test]
-    fn test_count_gpus_skips_nvswitches() {
-        let tmpdir = TempDir::new().unwrap();
-        create_pci_device(&tmpdir, "0000:41:00.0", "0x10de\n", "0x030200\n");
-        create_pci_device(&tmpdir, "0000:00:00.0", "0x10de\n", "0x068000\n");
-        assert_eq!(count_gpus_from(tmpdir.path().to_str().unwrap()), 1);
-    }
-
-    // --- SW_MNG device counting (PCI-based) ---
-
-    #[test]
-    fn test_count_sw_mng_single() {
-        let tmpdir = TempDir::new().unwrap();
-        create_mlx_pci_device(&tmpdir, "0000:b1:00.0", b"some data SW_MNG more data");
-        assert_eq!(count_sw_mng_from(tmpdir.path().to_str().unwrap()), 1);
-    }
-
-    #[test]
-    fn test_count_sw_mng_four() {
-        let tmpdir = TempDir::new().unwrap();
-        for i in 0..4 {
-            create_mlx_pci_device(&tmpdir, &format!("0000:b{}:00.0", i), b"SW_MNG");
+        for i in 0..switches {
+            add_switch(&f, &format!("0000:02:{i:02x}.0"));
         }
-        assert_eq!(count_sw_mng_from(tmpdir.path().to_str().unwrap()), 4);
-    }
-
-    #[test]
-    fn test_count_sw_mng_skips_non_sw_mng() {
-        let tmpdir = TempDir::new().unwrap();
-        create_mlx_pci_device(&tmpdir, "0000:b1:00.0", b"SW_MNG");
-        create_mlx_pci_device(&tmpdir, "0000:b2:00.0", b"some other data");
-        assert_eq!(count_sw_mng_from(tmpdir.path().to_str().unwrap()), 1);
-    }
-
-    #[test]
-    fn test_count_sw_mng_skips_non_mellanox() {
-        let tmpdir = TempDir::new().unwrap();
-        create_mlx_pci_device(&tmpdir, "0000:b1:00.0", b"SW_MNG");
-        // Non-Mellanox device with SW_MNG in VPD
-        let dev = tmpdir.path().join("0000:b2:00.0");
-        fs::create_dir_all(&dev).unwrap();
-        fs::write(dev.join("vendor"), "0x10de\n").unwrap();
-        fs::write(dev.join("vpd"), b"SW_MNG").unwrap();
-        assert_eq!(count_sw_mng_from(tmpdir.path().to_str().unwrap()), 1);
-    }
-
-    #[test]
-    fn test_count_sw_mng_no_vpd_file() {
-        let tmpdir = TempDir::new().unwrap();
-        let dev = tmpdir.path().join("0000:b1:00.0");
-        fs::create_dir_all(&dev).unwrap();
-        fs::write(dev.join("vendor"), "0x15b3\n").unwrap();
-        // No vpd file
-        assert_eq!(count_sw_mng_from(tmpdir.path().to_str().unwrap()), 0);
-    }
-
-    #[test]
-    fn test_count_sw_mng_no_pci_dir() {
-        assert_eq!(count_sw_mng_from("/nonexistent/path"), 0);
-    }
-
-    #[test]
-    fn test_count_sw_mng_empty_dir() {
-        let tmpdir = TempDir::new().unwrap();
-        assert_eq!(count_sw_mng_from(tmpdir.path().to_str().unwrap()), 0);
-    }
-
-    // --- Mode detection ---
-
-    #[test]
-    fn test_detect_cpu_mode() {
-        let pci = TempDir::new().unwrap();
-        let d = detect_from(pci.path().to_str().unwrap());
-        assert_eq!(d.mode, "cpu");
-        assert!(d.nvswitch.is_none());
-    }
-
-    #[test]
-    fn test_detect_gpu_mode() {
-        let pci = TempDir::new().unwrap();
-        create_pci_device(&pci, "0000:41:00.0", "0x10de\n", "0x030200\n");
-        let d = detect_from(pci.path().to_str().unwrap());
-        assert_eq!(d.mode, "gpu");
-        assert!(d.nvswitch.is_none());
-    }
-
-    #[test]
-    fn test_detect_gpu_bare_metal_nvl4() {
-        let pci = TempDir::new().unwrap();
-        for i in 0..4 {
-            create_pci_device(&pci, &format!("0000:0{}:00.0", i), "0x10de\n", "0x068000\n");
+        for i in 0..management_pfs {
+            f.add_connectx(&format!("0000:03:00.{i}"), i % 2 == 0);
         }
-        for i in 0..8 {
-            create_pci_device(&pci, &format!("0000:4{}:00.0", i), "0x10de\n", "0x030200\n");
-        }
-        let d = detect_from(pci.path().to_str().unwrap());
-        assert_eq!(d.mode, "gpu");
-        assert_eq!(d.nvswitch, Some("nvl4"));
+        assert_eq!(detect(&f.sysfs), expected);
     }
 
     #[test]
-    fn test_detect_gpu_bare_metal_nvl5() {
-        let pci = TempDir::new().unwrap();
-        // 8 GPUs + 4 CX7 PFs (all SW_MNG) on PCIe, no NVSwitches
-        for i in 0..8 {
-            create_pci_device(&pci, &format!("0000:4{}:00.0", i), "0x10de\n", "0x030200\n");
+    fn ordinary_nic_does_not_select_fabric_services() {
+        let f = fake();
+        f.add_connectx("0000:03:00.0", false);
+        assert_eq!(detect(&f.sysfs), Mode::Cpu);
+    }
+
+    // The guest sees the host's VPD, but QEMU puts each passed-through PF in
+    // its own slot. An unmarked sibling PF therefore never shares a slot with
+    // a marked PF, and the marked PFs alone must select the fabric.
+    #[test]
+    fn guest_layout_with_one_pf_per_slot_selects_connectx() {
+        let f = fake();
+        for (i, marked) in [true, true, false, false].into_iter().enumerate() {
+            f.add_connectx(&format!("0000:{:02x}:00.0", 5 + i), marked);
         }
-        for i in 0..4 {
-            create_mlx_pci_device(&pci, &format!("0000:ab:00.{}", i), b"SW_MNG");
-        }
-        let d = detect_from(pci.path().to_str().unwrap());
-        assert_eq!(d.mode, "gpu");
-        assert_eq!(d.nvswitch, Some("nvl5"));
+        assert_eq!(detect(&f.sysfs), Mode::ServiceVm(Fabric::ConnectX));
+        add_gpu(&f, "0000:09:00.0");
+        assert_eq!(detect(&f.sysfs), gpu(Some(Fabric::ConnectX), 1));
+    }
+
+    #[rstest]
+    #[case(Mode::Cpu, None)]
+    #[case(gpu(None, 1), Some(NvLink::Disabled))]
+    #[case(gpu(None, 2), Some(NvLink::Enabled))]
+    #[case(gpu(Some(Fabric::DirectNvSwitch), 1), Some(NvLink::Enabled))]
+    #[case(gpu(Some(Fabric::ConnectX), 1), Some(NvLink::Enabled))]
+    #[case(Mode::ServiceVm(Fabric::DirectNvSwitch), Some(NvLink::Enabled))]
+    #[case(Mode::ServiceVm(Fabric::ConnectX), None)]
+    fn nvidia_driver_load_per_mode(#[case] mode: Mode, #[case] nvidia_driver: Option<NvLink>) {
+        assert_eq!(mode.nvidia_driver(), nvidia_driver);
     }
 
     #[test]
-    fn test_detect_servicevm_nvl4() {
-        let pci = TempDir::new().unwrap();
-        for i in 0..4 {
-            create_pci_device(&pci, &format!("0000:0{}:00.0", i), "0x10de\n", "0x068000\n");
-        }
-        let d = detect_from(pci.path().to_str().unwrap());
-        assert_eq!(d.mode, "servicevm-nvl4");
-        assert_eq!(d.nvswitch, Some("nvl4"));
+    fn other_vendors_display_functions_do_not_select_gpu_services() {
+        let f = fake();
+        f.add_pci_device("0000:01:00.0", 0x1002, 0x2330, 0x030000, None);
+        assert_eq!(detect(&f.sysfs), Mode::Cpu);
+        add_gpu(&f, "0000:02:00.0");
+        assert_eq!(detect(&f.sysfs), gpu(None, 1));
     }
 
     #[test]
-    fn test_detect_servicevm_nvl5() {
-        let pci = TempDir::new().unwrap();
-        // NVL5: no NVSwitches or GPUs on PCIe, only 4 CX7 PFs (all SW_MNG)
-        for i in 0..4 {
-            create_mlx_pci_device(&pci, &format!("0000:ab:00.{}", i), b"SW_MNG");
-        }
-        let d = detect_from(pci.path().to_str().unwrap());
-        assert_eq!(d.mode, "servicevm-nvl5");
-        assert_eq!(d.nvswitch, Some("nvl5"));
+    #[should_panic(expected = "mixed direct NVSwitch and ConnectX")]
+    fn mixed_interfaces_are_rejected() {
+        let f = fake();
+        add_switch(&f, "0000:02:00.0");
+        f.add_connectx("0000:03:00.0", true);
+        detect(&f.sysfs);
     }
 
     #[test]
-    fn test_detect_unexpected_topology_panics() {
-        let pci = TempDir::new().unwrap();
-        // 2 NVSwitches + 3 GPUs — not a known topology
-        for i in 0..2 {
-            create_pci_device(&pci, &format!("0000:0{}:00.0", i), "0x10de\n", "0x068000\n");
-        }
-        for i in 0..3 {
-            create_pci_device(&pci, &format!("0000:4{}:00.0", i), "0x10de\n", "0x030200\n");
-        }
-        let result = panic::catch_unwind(|| {
-            detect_from(pci.path().to_str().unwrap());
-        });
-        assert!(result.is_err());
+    #[should_panic(expected = "discover PCI topology")]
+    fn incomplete_scan_cannot_select_cpu_mode() {
+        let f = fake();
+        f.add_device("0000:01:00.0", None);
+        detect(&f.sysfs);
+    }
+
+    #[test]
+    #[should_panic(expected = "discover PCI topology")]
+    fn malformed_vpd_stops_the_boot() {
+        let f = fake();
+        f.add_connectx("0000:03:00.0", true);
+        fs::write(f.device("0000:03:00.0").join("vpd"), [0x90]).unwrap();
+        detect(&f.sysfs);
+    }
+
+    #[test]
+    fn management_port_is_the_first_sm_enabled_port_of_a_management_pf() {
+        let f = fake();
+        // An ordinary NIC with an SM-enabled port on the lowest address.
+        f.add_connectx("0000:01:00.0", false);
+        f.add_infiniband("mlx5_0", "0000:01:00.0", "1: CA", "");
+        add_ib_port(&f, "mlx5_0", 1, "0x0", "fe80::9");
+        f.add_connectx("0000:05:00.0", true);
+        f.add_infiniband("mlx5_1", "0000:05:00.0", "1: CA", "");
+        add_ib_port(&f, "mlx5_1", 1, "0x0", "fe80::5");
+        f.add_connectx("0000:03:00.0", true);
+        f.add_infiniband("mlx5_2", "0000:03:00.0", "1: CA", "");
+        // SM disabled on the first port of the lowest management PF.
+        add_ib_port(&f, "mlx5_2", 1, "0x400", "fe80::2");
+        add_ib_port(&f, "mlx5_2", 2, "0x0", "fe80::3");
+        assert_eq!(guid(&f), "0x0000000000000003");
+    }
+
+    #[test]
+    #[should_panic(expected = "SM-enabled management port")]
+    fn sm_disabled_ports_cannot_start_nvlsm() {
+        let f = fake();
+        f.add_connectx("0000:05:00.0", true);
+        f.add_infiniband("mlx5_0", "0000:05:00.0", "1: CA", "");
+        add_ib_port(&f, "mlx5_0", 1, "0x400", "fe80::5");
+        guid(&f);
+    }
+
+    #[test]
+    #[should_panic(expected = "discover NVLink management ports")]
+    fn missing_rdma_tree_is_an_error_not_an_empty_fabric() {
+        let f = fake();
+        f.add_connectx("0000:05:00.0", true);
+        guid(&f);
     }
 }
