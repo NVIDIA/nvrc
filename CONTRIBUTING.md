@@ -120,10 +120,14 @@ kata-agent fork → syslog poll
 
 **Operation Modes**:
 
-- `gpu` (default): Full GPU initialization with drivers and daemons
-- `cpu`: Skip GPU setup, jump to kata-agent
-- `nvswitch-nvl4`: NVSwitch mode for H100/H200/H800
-- `nvswitch-nvl5`: NVSwitch mode for B200/B300/B100
+The mode is selected from PCI discovery, not from a parameter:
+
+- GPU: NVIDIA GPUs assigned, with or without a fabric
+- Service VM: fabric devices assigned without GPUs
+- CPU: neither, jump to kata-agent
+
+A fabric is either direct NVSwitch devices (H100/H200-style) or ConnectX
+management PFs (Bx00/Rx00-style).
 
 **Configuration**: Via kernel parameters only (no config files) - see
 `/proc/cmdline`
