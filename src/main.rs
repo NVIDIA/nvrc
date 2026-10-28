@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) NVIDIA CORPORATION
 
-use ::NVRC::daemon::{FABRIC_MODE_FULL, FABRIC_MODE_SHARED};
+use ::NVRC::daemon::{FmFabric, FABRIC_MODE_FULL, FABRIC_MODE_SHARED};
 use ::NVRC::kata_agent::{self, SYSLOG_POLL_FOREVER as POLL_FOREVER};
 use ::NVRC::mode::{Fabric, Mode};
 use ::NVRC::nvrc::NVRC;
@@ -44,7 +44,7 @@ fn mode_gpu(init: &mut NVRC, fabric: Option<Fabric>, topology: &Topology) {
 /// both on the GUID of the management port.
 fn start_fabric(init: &mut NVRC, fabric: Fabric, fabric_mode: u8, topology: &Topology) {
     match fabric {
-        Fabric::DirectNvSwitch => init.nv_fabricmanager(fabric_mode, "greedy"),
+        Fabric::DirectNvSwitch => init.nv_fabricmanager(FmFabric::DirectNvSwitch, fabric_mode),
         Fabric::ConnectX => {
             // A port has a GUID only after the RDMA drivers have registered
             // the management PFs. The drivers may be built into the kernel, so
@@ -52,10 +52,10 @@ fn start_fabric(init: &mut NVRC, fabric: Fabric, fabric_mode: u8, topology: &Top
             modprobe::load_unless_present("ib_umad", "/sys/class/infiniband_mad");
             modprobe::load_unless_present("mlx5_ib", "/sys/bus/auxiliary/drivers/mlx5_ib.rdma");
 
-            init.port_guid = Some(mode::management_port_guid(topology, &Sysfs::default()));
-            init.nv_nvlsm();
+            let guid = mode::management_port_guid(topology, &Sysfs::default());
+            init.nv_nvlsm(&guid);
             init.health_checks();
-            init.nv_fabricmanager(fabric_mode, "symmetric");
+            init.nv_fabricmanager(FmFabric::ConnectX { port_guid: &guid }, fabric_mode);
         }
     }
     init.health_checks();

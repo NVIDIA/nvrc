@@ -47,6 +47,37 @@ pub const FABRIC_MODE_FULL: u8 = 0;
 /// FABRIC_MODE=1: shared NVSwitch virtualization, GPUs in tenant VMs.
 pub const FABRIC_MODE_SHARED: u8 = 1;
 
+/// The fabric type Fabric Manager is started for. A ConnectX fabric has a
+/// management port GUID, passed to FM and NVLSM with `-g`. Direct NVSwitches
+/// have none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FmFabric<'a> {
+    DirectNvSwitch,
+    ConnectX { port_guid: &'a str },
+}
+
+impl FmFabric<'_> {
+    /// PARTITION_RAIL_POLICY: greedy on direct NVSwitches (NVL4); symmetric on
+    /// ConnectX management PFs (NVL5), where CC on Blackwell requires it.
+    fn rail_policy(&self) -> &'static str {
+        match self {
+            FmFabric::DirectNvSwitch => "greedy",
+            FmFabric::ConnectX { .. } => "symmetric",
+        }
+    }
+}
+
+fn fabricmanager_args<'a>(fabric: &FmFabric<'a>) -> Vec<&'a str> {
+    match fabric {
+        FmFabric::DirectNvSwitch => vec!["-c", FM_RUNTIME_CONFIG],
+        FmFabric::ConnectX { port_guid } => vec!["-c", FM_RUNTIME_CONFIG, "-g", port_guid],
+    }
+}
+
+fn nvlsm_args<'a>(config: &'a str, port_guid: &'a str) -> [&'a str; 6] {
+    ["-F", config, "-g", port_guid, "-f", "stdout"]
+}
+
 /// Configurable path parameters allow testing with /bin/true instead of real
 /// NVIDIA binaries that don't exist in the test environment.
 impl NVRC {
@@ -97,51 +128,42 @@ impl NVRC {
 
     /// NVSwitch fabric manager is only needed for multi-GPU NVLink topologies.
     /// Disabled by default since most VMs have single GPUs.
-    pub fn nv_fabricmanager(&mut self, fabric_mode: u8, rail_policy: &str) {
+    pub fn nv_fabricmanager(&mut self, fabric: FmFabric, fabric_mode: u8) {
         // The stock config ships in the gpu extension; the editable runtime copy
         // stays on the writable /run tmpfs.
         let fm_config = gpu_extension::path(FM_CONFIG);
         fs::copy(&fm_config, FM_RUNTIME_CONFIG)
             .or_panic(format_args!("copy {fm_config} to {FM_RUNTIME_CONFIG}"));
-        self.configure_fabricmanager(FM_RUNTIME_CONFIG, fabric_mode, rail_policy);
+        self.configure_fabricmanager(FM_RUNTIME_CONFIG, fabric_mode, &fabric);
         fs::set_permissions(FM_RUNTIME_CONFIG, fs::Permissions::from_mode(0o400))
             .or_panic(format_args!("set permissions {FM_RUNTIME_CONFIG}"));
         kmsg::wait_for_marker_after("FM starting NvLink Inband", 120, || {
-            self.spawn_fabricmanager(&gpu_extension::path("/bin/nv-fabricmanager"))
+            self.spawn_fabricmanager(&gpu_extension::path("/bin/nv-fabricmanager"), &fabric)
         });
     }
 
-    fn spawn_fabricmanager(&mut self, bin: &str) {
-        let guid = self.port_guid.clone();
-        let args: Vec<&str> = ["-c", FM_RUNTIME_CONFIG]
-            .into_iter()
-            .chain(guid.iter().flat_map(|g| ["-g", g.as_str()]))
-            .collect();
-        self.spawn_daemon("nv-fabricmanager", bin, &args);
+    fn spawn_fabricmanager(&mut self, bin: &str, fabric: &FmFabric) {
+        self.spawn_daemon("nv-fabricmanager", bin, &fabricmanager_args(fabric));
     }
 
-    /// CX7 bridges require NVLSM to manage NVLink subnet before FM can initialize the fabric.
-    pub fn nv_nvlsm(&mut self) {
-        self.spawn_nvlsm(&gpu_extension::path("/sbin/nvlsm"))
+    /// ConnectX management PFs need NVLSM on the management port's GUID to
+    /// bring up the NVLink subnet before FM can initialize the fabric.
+    pub fn nv_nvlsm(&mut self, port_guid: &str) {
+        self.spawn_nvlsm(&gpu_extension::path("/sbin/nvlsm"), port_guid)
     }
 
-    fn spawn_nvlsm(&mut self, bin: &str) {
-        let Some(guid) = self.port_guid.clone() else {
-            return;
-        };
+    fn spawn_nvlsm(&mut self, bin: &str, port_guid: &str) {
         let nvlsm_config = gpu_extension::path(NVLSM_CONFIG);
-        let args = ["-F", &nvlsm_config, "-g", &guid, "-f", "stdout"];
-        self.spawn_daemon("nvlsm", bin, &args);
+        self.spawn_daemon("nvlsm", bin, &nvlsm_args(&nvlsm_config, port_guid));
     }
 
     /// Write FABRIC_MODE and PARTITION_RAIL_POLICY to fabricmanager.cfg.
     /// FABRIC_MODE: 0 = bare metal (GPUs local), 1 = service VM (GPUs in tenant VMs)
-    /// PARTITION_RAIL_POLICY: "greedy" (NVL4) or "symmetric" (NVL5, required for CC on Blackwell)
-    fn configure_fabricmanager(&self, cfg_path: &str, fabric_mode: u8, rail_policy: &str) {
+    fn configure_fabricmanager(&self, cfg_path: &str, fabric_mode: u8, fabric: &FmFabric) {
         let fm = &fabric_mode.to_string();
         let updates = &[
             ("FABRIC_MODE", fm.as_str()),
-            ("PARTITION_RAIL_POLICY", rail_policy),
+            ("PARTITION_RAIL_POLICY", fabric.rail_policy()),
         ];
         update_config_file(cfg_path, updates);
     }
@@ -152,6 +174,10 @@ mod tests {
     use super::*;
     use rstest::rstest;
     use tempfile::TempDir;
+
+    const CONNECTX: FmFabric = FmFabric::ConnectX {
+        port_guid: "0xdeadbeef",
+    };
 
     // === Args builder tests ===
 
@@ -208,8 +234,8 @@ mod tests {
         fs::write(cfg, "FABRIC_MODE=0\n").unwrap();
 
         let mut nvrc = NVRC::default();
-        nvrc.configure_fabricmanager(cfg, FABRIC_MODE_FULL, "greedy");
-        nvrc.spawn_fabricmanager("/bin/true");
+        nvrc.configure_fabricmanager(cfg, FABRIC_MODE_FULL, &FmFabric::DirectNvSwitch);
+        nvrc.spawn_fabricmanager("/bin/true", &FmFabric::DirectNvSwitch);
 
         let content = fs::read_to_string(cfg).unwrap();
         assert!(content.contains("FABRIC_MODE=0"));
@@ -264,15 +290,14 @@ mod tests {
     #[cfg_attr(miri, ignore = "miri cannot emulate process spawn")]
     fn test_spawn_fabricmanager_success() {
         let mut nvrc = NVRC::default();
-        nvrc.spawn_fabricmanager("/bin/true");
+        nvrc.spawn_fabricmanager("/bin/true", &FmFabric::DirectNvSwitch);
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "miri cannot emulate process spawn")]
     fn test_spawn_fabricmanager_with_port_guid() {
         let mut nvrc = NVRC::default();
-        nvrc.port_guid = Some("0xdeadbeef".to_string());
-        nvrc.spawn_fabricmanager("/bin/true");
+        nvrc.spawn_fabricmanager("/bin/true", &CONNECTX);
         nvrc.health_checks();
     }
 
@@ -280,24 +305,55 @@ mod tests {
     #[cfg_attr(miri, ignore = "miri cannot emulate process spawn")]
     fn test_spawn_nvlsm_success() {
         let mut nvrc = NVRC::default();
-        nvrc.port_guid = Some("0xdeadbeef".to_string());
-        nvrc.spawn_nvlsm("/bin/true");
+        nvrc.spawn_nvlsm("/bin/true", "0xdeadbeef");
         nvrc.health_checks();
     }
 
     #[test]
+    fn fm_and_nvlsm_get_the_port_guid_with_g() {
+        assert_eq!(
+            fabricmanager_args(&FmFabric::DirectNvSwitch),
+            ["-c", FM_RUNTIME_CONFIG]
+        );
+        assert_eq!(
+            fabricmanager_args(&CONNECTX),
+            ["-c", FM_RUNTIME_CONFIG, "-g", "0xdeadbeef"]
+        );
+        assert_eq!(
+            nvlsm_args("/nvlsm.conf", "0xdeadbeef"),
+            ["-F", "/nvlsm.conf", "-g", "0xdeadbeef", "-f", "stdout"]
+        );
+    }
+
+    // The next two tests call the real binary paths. They return early on a
+    // host with the gpu extension installed, where they would start a daemon.
+
+    #[test]
     #[cfg_attr(miri, ignore = "miri cannot emulate process spawn")]
-    fn test_spawn_nvlsm_skipped_without_guid() {
-        let mut nvrc = NVRC::default();
-        // port_guid is None, should be a no-op
-        nvrc.spawn_nvlsm("/bin/true");
+    fn nv_nvlsm_panics_without_the_binary() {
+        let bin = gpu_extension::path("/sbin/nvlsm");
+        if std::path::Path::new(&bin).exists() {
+            return;
+        }
+        let err = std::panic::catch_unwind(|| NVRC::default().nv_nvlsm("0xdeadbeef")).unwrap_err();
+        let message = err.downcast_ref::<String>().unwrap();
+        assert!(message.starts_with(&format!("start {bin}")), "{message}");
     }
 
     #[test]
-    fn test_nv_nvlsm_skipped_without_guid() {
-        // Resolves the nvlsm binary path, then no-ops without a port GUID.
-        let mut nvrc = NVRC::default();
-        nvrc.nv_nvlsm();
+    #[cfg_attr(miri, ignore = "miri does not implement the copy syscalls")]
+    fn nv_fabricmanager_panics_without_the_stock_config() {
+        if std::path::Path::new(&gpu_extension::path(FM_CONFIG)).exists() {
+            return;
+        }
+        let err = std::panic::catch_unwind(|| {
+            NVRC::default().nv_fabricmanager(FmFabric::DirectNvSwitch, FABRIC_MODE_SHARED)
+        })
+        .unwrap_err();
+        assert!(err
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains(FM_RUNTIME_CONFIG));
     }
 
     #[test]
@@ -324,28 +380,29 @@ mod tests {
     // === Fabricmanager configuration tests ===
 
     /// Run configure_fabricmanager over a config seeded with `initial`.
-    fn configured(initial: &str, fabric_mode: u8, rail_policy: &str) -> String {
+    fn configured(initial: &str, fabric_mode: u8, fabric: FmFabric) -> String {
         use tempfile::NamedTempFile;
 
         let tmpfile = NamedTempFile::new().unwrap();
         let path = tmpfile.path().to_str().unwrap();
         fs::write(path, initial).unwrap();
 
-        NVRC::default().configure_fabricmanager(path, fabric_mode, rail_policy);
+        NVRC::default().configure_fabricmanager(path, fabric_mode, &fabric);
 
         fs::read_to_string(path).unwrap()
     }
 
     #[rstest]
-    #[case::bare_metal_greedy(FABRIC_MODE_FULL, "greedy")]
-    #[case::bare_metal_nvl5_symmetric(FABRIC_MODE_FULL, "symmetric")]
-    #[case::servicevm_nvl4(FABRIC_MODE_SHARED, "greedy")]
-    #[case::servicevm_nvl5(FABRIC_MODE_SHARED, "symmetric")]
+    #[case::bare_metal_nvl4(FABRIC_MODE_FULL, FmFabric::DirectNvSwitch, "greedy")]
+    #[case::bare_metal_nvl5(FABRIC_MODE_FULL, CONNECTX, "symmetric")]
+    #[case::servicevm_nvl4(FABRIC_MODE_SHARED, FmFabric::DirectNvSwitch, "greedy")]
+    #[case::servicevm_nvl5(FABRIC_MODE_SHARED, CONNECTX, "symmetric")]
     fn test_configure_fabricmanager_writes_mode_and_rail_policy(
         #[case] fabric_mode: u8,
+        #[case] fabric: FmFabric,
         #[case] rail_policy: &str,
     ) {
-        let content = configured("", fabric_mode, rail_policy);
+        let content = configured("", fabric_mode, fabric);
 
         assert!(content.contains(&format!("FABRIC_MODE={fabric_mode}")));
         assert!(content.contains(&format!("PARTITION_RAIL_POLICY={rail_policy}")));
@@ -353,7 +410,11 @@ mod tests {
 
     #[test]
     fn test_configure_fabricmanager_updates_existing() {
-        let content = configured("FABRIC_MODE=0\n", FABRIC_MODE_SHARED, "greedy");
+        let content = configured(
+            "FABRIC_MODE=0\n",
+            FABRIC_MODE_SHARED,
+            FmFabric::DirectNvSwitch,
+        );
 
         assert!(content.contains("FABRIC_MODE=1"));
         assert_eq!(
@@ -370,7 +431,7 @@ mod tests {
         let content = configured(
             "# Comment\nOTHER_SETTING=value\nFABRIC_MODE=0\n",
             FABRIC_MODE_SHARED,
-            "greedy",
+            FmFabric::DirectNvSwitch,
         );
 
         assert!(content.contains("# Comment"));
