@@ -47,6 +47,14 @@ pub const FABRIC_MODE_FULL: u8 = 0;
 /// FABRIC_MODE=1: shared NVSwitch virtualization, GPUs in tenant VMs.
 pub const FABRIC_MODE_SHARED: u8 = 1;
 
+/// Direct NVSwitches: FM runs the NVLink inband path itself and logs this line.
+const FM_READY_NVL4: &str = "FM starting NvLink Inband";
+/// ConnectX management PFs: NVLSM runs the subnet, so FM never logs the inband
+/// line. It logs its state instead. The state number is part of the text
+/// because FM also logs a "global fabric manager state" line with the same
+/// words.
+const FM_READY_NVL5: &str = "fabric manager state is `3` (configured)";
+
 /// The fabric type Fabric Manager is started for. A ConnectX fabric has a
 /// management port GUID, passed to FM and NVLSM with `-g`. Direct NVSwitches
 /// have none.
@@ -63,6 +71,16 @@ impl FmFabric<'_> {
         match self {
             FmFabric::DirectNvSwitch => "greedy",
             FmFabric::ConnectX { .. } => "symmetric",
+        }
+    }
+
+    /// The log line that shows FM has configured the fabric. FM writes it to
+    /// syslog only with LOG_USE_SYSLOG=1 in fabricmanager.cfg, which the guest
+    /// image sets. NVRC forwards syslog to kmsg.
+    fn ready_marker(&self) -> &'static str {
+        match self {
+            FmFabric::DirectNvSwitch => FM_READY_NVL4,
+            FmFabric::ConnectX { .. } => FM_READY_NVL5,
         }
     }
 }
@@ -137,7 +155,7 @@ impl NVRC {
         self.configure_fabricmanager(FM_RUNTIME_CONFIG, fabric_mode, &fabric);
         fs::set_permissions(FM_RUNTIME_CONFIG, fs::Permissions::from_mode(0o400))
             .or_panic(format_args!("set permissions {FM_RUNTIME_CONFIG}"));
-        kmsg::wait_for_marker_after("FM starting NvLink Inband", 120, || {
+        kmsg::wait_for_marker_after(fabric.ready_marker(), 120, || {
             self.spawn_fabricmanager(&gpu_extension::path("/bin/nv-fabricmanager"), &fabric)
         });
     }
@@ -146,8 +164,9 @@ impl NVRC {
         self.spawn_daemon("nv-fabricmanager", bin, &fabricmanager_args(fabric));
     }
 
-    /// ConnectX management PFs need NVLSM on the management port's GUID to
-    /// bring up the NVLink subnet before FM can initialize the fabric.
+    /// NVLSM brings up the NVLink subnet on ConnectX management PFs and must
+    /// run before FM. NVRC does not wait for it: NVLSM becomes master only
+    /// after FM has connected, so the FM ready line covers both.
     pub fn nv_nvlsm(&mut self, port_guid: &str) {
         self.spawn_nvlsm(&gpu_extension::path("/sbin/nvlsm"), port_guid)
     }
@@ -323,6 +342,30 @@ mod tests {
             nvlsm_args("/nvlsm.conf", "0xdeadbeef"),
             ["-F", "/nvlsm.conf", "-g", "0xdeadbeef", "-f", "stdout"]
         );
+    }
+
+    /// Log lines captured from kmsg on a DGX in Service VM mode, FM 615.71.09.
+    const FM_CONFIGURED_LINE: &str = "[   32.323834] NVRC::syslog[1]: Nov  1 02:00:31 nv-fabricmanager: [Nov 01 2026 02:00:31] [INFO] [tid 280] fabric management state monitor detected fabric manager state update; fabric manager state is `3` (configured)\n";
+    const FM_OPERATIONAL_LINE: &str = "[   29.1] NVRC::syslog[1]: Nov  1 02:00:28 nv-fabricmanager: [Nov 01 2026 02:00:28] [INFO] [tid 280] global fabric manager state monitor detected global fabric manager state update; global fabric manager state is `1` (operational)\n";
+    const SM_MASTER_SEEN_BY_FM_LINE: &str = "[   29.2] NVRC::syslog[1]: Nov  1 02:00:28 nv-fabricmanager: [Nov 01 2026 02:00:28] [INFO] [tid 279] subnet manager state monitor received subnet manager get state response with ok status; subnet manager state is `4` (master)\n";
+
+    // FM on ConnectX management PFs never logs the inband line. NVRC waited
+    // for it and timed out after 120 s.
+    #[test]
+    fn connectx_fabric_waits_for_the_configured_line() {
+        let captured = [
+            FM_OPERATIONAL_LINE,
+            SM_MASTER_SEEN_BY_FM_LINE,
+            FM_CONFIGURED_LINE,
+        ];
+        let inband = FmFabric::DirectNvSwitch.ready_marker();
+        assert!(captured.iter().all(|line| !line.contains(inband)));
+        let configured = CONNECTX.ready_marker();
+        let ready: Vec<&str> = captured
+            .into_iter()
+            .filter(|line| line.contains(configured))
+            .collect();
+        assert_eq!(ready, [FM_CONFIGURED_LINE]);
     }
 
     // The next two tests call the real binary paths. They return early on a
