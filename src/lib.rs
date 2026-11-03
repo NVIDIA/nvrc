@@ -22,6 +22,7 @@ pub mod mode;
 pub mod modprobe;
 pub mod mount;
 pub mod net;
+pub mod nic_cdi;
 pub mod nvrc;
 pub mod smi;
 pub mod syslog;

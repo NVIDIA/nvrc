@@ -33,12 +33,30 @@ pub fn load_nvidia(nvlink: NvLink) {
 /// For drivers that may be built into the kernel. modprobe fails for those
 /// when the image has no module tree, so the load is skipped when `marker`
 /// exists: a sysfs node that the driver creates, built in or loaded.
-pub fn load_unless_present(module: &str, marker: &str) {
-    if Path::new(marker).exists() {
-        debug!("{module}: {marker} exists, not loading");
+fn load_unless_present(module: &str, marker: &Path) {
+    if marker.exists() {
+        debug!("{module}: {} exists, not loading", marker.display());
         return;
     }
     run(module, &[])
+}
+
+/// The RDMA drivers a ConnectX function needs, each with the sysfs node that
+/// shows it is present. mlx5_ib creates the InfiniBand device, ib_umad the MAD
+/// devices, and rdma_ucm /dev/infiniband/rdma_cm. A workload cannot load
+/// rdma_ucm itself after the module lockdown.
+const RDMA_DRIVERS: [(&str, &str); 3] = [
+    ("mlx5_ib", "bus/auxiliary/drivers/mlx5_ib.rdma"),
+    ("ib_umad", "class/infiniband_mad"),
+    ("rdma_ucm", "class/misc/rdma_cm"),
+];
+
+/// Loading a driver creates the functions' sysfs nodes before modprobe
+/// returns, so they can be read right after this call.
+pub fn load_rdma(sysfs: &Path) {
+    RDMA_DRIVERS
+        .iter()
+        .for_each(|(module, marker)| load_unless_present(module, &sysfs.join(marker)));
 }
 
 /// The GPU extension supplies modules matching its userspace driver stack.
@@ -105,7 +123,16 @@ mod tests {
     #[test]
     fn present_marker_skips_modprobe() {
         let tmpdir = tempfile::tempdir().unwrap();
-        load_unless_present("nvrc-no-such-module", tmpdir.path().to_str().unwrap());
+        load_unless_present("nvrc-no-such-module", tmpdir.path());
+    }
+
+    #[test]
+    fn present_rdma_drivers_are_not_loaded() {
+        let sysfs = tempfile::tempdir().unwrap();
+        RDMA_DRIVERS
+            .iter()
+            .for_each(|(_, marker)| std::fs::create_dir_all(sysfs.path().join(marker)).unwrap());
+        load_rdma(sysfs.path());
     }
 
     #[test]
@@ -115,7 +142,7 @@ mod tests {
     fn missing_marker_loads_the_module() {
         let tmpdir = tempfile::tempdir().unwrap();
         let marker = tmpdir.path().join("absent");
-        load_unless_present("nvrc-no-such-module", marker.to_str().unwrap());
+        load_unless_present("nvrc-no-such-module", &marker);
     }
 
     #[test]

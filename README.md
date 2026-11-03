@@ -43,7 +43,7 @@ flowchart TD
     
     NVL4Mode --> NVL4Steps[• Load nvidia.ko<br/>• Start fabric-mgr greedy<br/>• Health checks]
     
-    NVL5Mode --> NVL5Steps[• Load ib_umad mlx5_ib<br/>• Select management-port GUID<br/>• Start nvlsm<br/>• Start fabric-mgr symmetric<br/>• Health checks]
+    NVL5Mode --> NVL5Steps[• Load mlx5_ib ib_umad rdma_ucm<br/>• Select management-port GUID<br/>• Start nvlsm<br/>• Start fabric-mgr symmetric<br/>• Health checks]
     
     GPUSteps --> Lockdown
     CPUSteps --> Lockdown
@@ -80,23 +80,24 @@ management-PF count:
 
 `pcilibs_rs::platform::discover_topology` lists GPUs of every vendor,
 NVSwitches and Mellanox management PFs by PCI class and VPD role; only NVIDIA
-GPUs select GPU services. Mode selection discovers the topology once and
-carries the isolated-GPU decision into the driver load. PCIe-only GPUs
-start GPU services without fabric services or an RDMA device tree. Direct
-NVSwitch devices select the H100/H200-style FM path; ConnectX management PFs
-select the Bx00/Rx00-style RDMA/NVLSM/FM path. GPU device and subsystem IDs do
-not influence mode selection, and no SMBIOS or OEM model mapping is used.
+GPUs select GPU services. One scan at boot serves the NIC CDI spec and mode
+selection, which carries the isolated-GPU decision into the driver load.
+PCIe-only GPUs start GPU services without fabric services or an RDMA device
+tree. Direct NVSwitch devices select the H100/H200-style FM path; ConnectX
+management PFs select the Bx00/Rx00-style RDMA/NVLSM/FM path. GPU device and
+subsystem IDs do not influence mode selection, and no SMBIOS or OEM model
+mapping is used.
 
 A single GPU with no fabric has no NVLink peer, so its driver loads with
 `NVreg_NvLinkDisable=1`. Any other assignment keeps NVLink enabled.
 
 PF visibility can change with firmware and VM assignment, so neither four PFs
-nor a marker on every PF is required. `ib_umad` and `mlx5_ib` are loaded only
-when the kernel does not already provide them: a kernel that builds them in
-has no module tree for modprobe to resolve them from. Once the RDMA drivers
-are up, NVRC reads the InfiniBand class and selects the SM-enabled ports that
-belong to those management PFs. It uses the first port in PCI-address/port
-order and passes its GUID to both NVLSM and FM.
+nor a marker on every PF is required. `mlx5_ib`, `ib_umad` and `rdma_ucm` are
+loaded only when the kernel does not already provide them: a kernel that
+builds them in has no module tree for modprobe to resolve them from. Once the
+RDMA drivers are up, NVRC reads the InfiniBand class and selects the SM-enabled
+ports that belong to those management PFs. It uses the first port in
+PCI-address/port order and passes its GUID to both NVLSM and FM.
 
 Discovery is fail-fast. An unreadable PCI attribute, a mixed direct-NVSwitch and
 ConnectX topology, or an unreadable or malformed VPD on any Mellanox PF stops
@@ -155,6 +156,25 @@ skips setup.
 | --------------------------- | --------------------------------------- | -------- | -------------------------------------------------------------------------------------------------- |
 | `nvrc.uvm.persistence.mode` | `on/off`, `true/false`, `1/0`, `yes/no` | `true`   | UVM persistence mode keeps unified memory state across CUDA context teardowns.                     |
 | `nvrc.dcgm`                 | `on/off`, `true/false`, `1/0`, `yes/no` | `false`  | Enable DCGM (Data Center GPU Manager) for telemetry and health monitoring.                         |
+
+### CDI specs
+
+Two specs under `/var/run/cdi` let kata-agent resolve the device names the
+runtime annotates containers with. `nvidia-ctk cdi generate` writes
+`nvidia.yaml` for the GPUs. NVRC writes `nvidia-nic.json` for the VM's ConnectX
+functions, PF or VF, Ethernet or InfiniBand: one `nvidia.com/nic=<index>`
+device per function in PCI order, the order kata runtime-rs indexes them in,
+with the function's `uverbs`, `umad` and `issm` nodes and
+`NVIDIA_NIC_<index>=<PCI address>` in the container's environment. `rdma_cm`,
+which all functions share, is a spec-level edit, so a container that gets any
+of the devices gets it once. The agent cannot create a container whose device
+name has no spec, so NVRC writes the spec before it starts the agent. A VM
+with a ConnectX function needs `mlx5_ib`, `ib_umad` and `rdma_ucm` built into
+the kernel or loadable, whatever its mode: NVRC stops the boot otherwise. This
+is temporary: once
+`nvidia-ctk cdi generate` has a NIC mode
+(NVIDIA/nvidia-container-toolkit#2197), NVRC runs that, as it does for the
+GPUs.
 
 ### Example Configurations
 

@@ -75,7 +75,7 @@ NVRC is a statically linked Rust binary that runs as PID 1 in an ephemeral
 VM. On boot it mounts the guest filesystems, verifies and mounts
 guest extension images, discovers the NVIDIA devices assigned to the VM
 through sysfs, loads the NVIDIA kernel modules, starts the daemons the
-detected mode needs, generates the CDI specification, disables further kernel
+detected mode needs, writes the CDI specifications, disables further kernel
 module loading, and then execs kata-agent, which inherits PID 1. A forked
 NVRC child stays behind for the guest lifetime to drain `/dev/log` into
 `/run/syslog.log`; it keeps NVRC's privileges and is part of the
