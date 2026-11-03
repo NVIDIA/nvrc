@@ -8,11 +8,12 @@ use ::NVRC::nvrc::NVRC;
 use ::NVRC::toolkit::nvidia_ctk_cdi;
 use ::NVRC::{
     gpu_extension, guest_extension_image, hash, init, kmsg, lockdown, mode, modprobe, mount, net,
-    syslog,
+    nic_cdi, syslog,
 };
 use log::info;
 use pcilibs_rs::platform::Topology;
-use pcilibs_rs::Sysfs;
+use pcilibs_rs::{Sysfs, SYSFS};
+use std::path::Path;
 
 /// VMs with GPU passthrough need driver setup, clock tuning, and monitoring
 /// daemons before workloads can use the GPU. A fabric assigned alongside the
@@ -47,11 +48,8 @@ fn start_fabric(init: &mut NVRC, fabric: Fabric, fabric_mode: u8, topology: &Top
         Fabric::DirectNvSwitch => init.nv_fabricmanager(FmFabric::DirectNvSwitch, fabric_mode),
         Fabric::ConnectX => {
             // A port has a GUID only after the RDMA drivers have registered
-            // the management PFs. The drivers may be built into the kernel, so
-            // each load is skipped when the driver's sysfs node exists.
-            modprobe::load_unless_present("ib_umad", "/sys/class/infiniband_mad");
-            modprobe::load_unless_present("mlx5_ib", "/sys/bus/auxiliary/drivers/mlx5_ib.rdma");
-
+            // the management PFs.
+            modprobe::load_rdma(Path::new(SYSFS));
             let guid = mode::management_port_guid(topology, &Sysfs::default());
             init.nv_nvlsm(&guid);
             init.health_checks();
@@ -80,6 +78,10 @@ fn main() {
     gpu_extension::setup();
 
     let topology = mode::discover(&Sysfs::default());
+
+    // A NIC can be assigned to any VM, so this runs whatever the mode.
+    nic_cdi::write_spec(&topology);
+
     let mode = mode::select(&topology);
     if let Some(nvlink) = mode.nvidia_driver() {
         modprobe::load_nvidia(nvlink);
