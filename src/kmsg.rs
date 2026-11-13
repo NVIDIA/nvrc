@@ -2,6 +2,7 @@
 // Copyright (c) NVIDIA CORPORATION
 
 use crate::macros::ResultExt;
+use crate::nvrc::NVRC;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::os::unix::fs::OpenOptionsExt;
@@ -77,36 +78,45 @@ pub fn open_kmsg(path: &str) -> BufReader<File> {
     BufReader::new(file)
 }
 
-/// Run `start` (spawning a daemon), then wait for its `marker`. The log is
-/// opened first so the marker cannot be missed.
-pub fn wait_for_marker_after(marker: &str, timeout_secs: u32, start: impl FnOnce()) {
-    let mut reader = open_kmsg("/dev/kmsg");
-    start();
-    wait_for_marker(&mut reader, marker, timeout_secs);
-}
-
 /// Cap on one syslog wait: the file can also be appended to directly.
 const MAX_WAIT: Duration = Duration::from_millis(500);
 
-/// Block until `marker` appears in `reader` or `timeout_secs` expires.
-/// At end of file, waits on /dev/log (which feeds the file) instead of sleeping.
-pub fn wait_for_marker(reader: &mut BufReader<File>, marker: &str, timeout_secs: u32) {
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs as u64);
-    let mut line = String::new();
+impl NVRC {
+    /// Block until `marker` appears in /dev/kmsg or `timeout_secs` expires.
+    pub fn wait_for_marker(&mut self, marker: &str, timeout_secs: u32) {
+        self.wait_for_marker_in(&mut open_kmsg("/dev/kmsg"), marker, timeout_secs)
+    }
 
-    loop {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .unwrap_or_else(|| panic!("timeout waiting for: {marker}"));
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(n) if n > 0 && line.contains(marker) => {
-                info!("{marker}");
-                return;
+    /// At end of file, runs the health check. Then waits on /dev/log (which
+    /// feeds the file) instead of sleeping. A tracked daemon that exited with
+    /// an error fails init here with its exit status. Without the check it
+    /// fails as the marker timeout, 120 s or 600 s later.
+    fn wait_for_marker_in(
+        &mut self,
+        reader: &mut BufReader<File>,
+        marker: &str,
+        timeout_secs: u32,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs as u64);
+        let mut line = String::new();
+
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| panic!("timeout waiting for: {marker}"));
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(n) if n > 0 && line.contains(marker) => {
+                    info!("{marker}");
+                    return;
+                }
+                Ok(n) if n > 0 => {}
+                // EOF, WouldBlock or error: no new line yet.
+                _ => {
+                    self.health_checks();
+                    crate::syslog::try_poll_for(remaining.min(MAX_WAIT));
+                }
             }
-            Ok(n) if n > 0 => {}
-            // EOF, WouldBlock or error: wait for the next message.
-            _ => crate::syslog::try_poll_for(remaining.min(MAX_WAIT)),
         }
     }
 }
@@ -234,7 +244,7 @@ mod tests {
 
         let start = Instant::now();
         let found = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            wait_for_marker(&mut reader, MARKER, timeout_secs)
+            NVRC::default().wait_for_marker_in(&mut reader, MARKER, timeout_secs)
         }))
         .is_ok();
         (found, start.elapsed())
@@ -274,7 +284,7 @@ mod tests {
     )]
     fn test_wait_for_marker_nonexistent_file_panics() {
         let result = panic::catch_unwind(|| {
-            wait_for_marker(&mut open_kmsg("/nonexistent/path"), "marker", 1);
+            NVRC::default().wait_for_marker_in(&mut open_kmsg("/nonexistent/path"), "marker", 1);
         });
         assert!(result.is_err());
     }
@@ -294,13 +304,29 @@ mod tests {
         let marker = "NVRC_TEST_MARKER_12345";
 
         // /dev/kmsg is read from the syslog file; log the marker as syslog.rs would.
-        wait_for_marker_after(marker, 5, || {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(crate::syslog::SYSLOG_FILE_PATH)
-                .expect("open syslog file");
-            writeln!(file, "{}", marker).expect("write marker");
-        });
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(crate::syslog::SYSLOG_FILE_PATH)
+            .expect("open syslog file");
+        writeln!(file, "{}", marker).expect("write marker");
+        NVRC::default().wait_for_marker(marker, 5);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "miri cannot emulate process spawn")]
+    fn test_wait_for_marker_fails_at_once_when_daemon_exits_with_error() {
+        let tmp = NamedTempFile::new().unwrap();
+        let mut reader = open_kmsg(tmp.path().to_str().unwrap());
+        let mut nvrc = NVRC::default();
+        nvrc.spawn_daemon("false", "/bin/false", &[]);
+
+        let start = Instant::now();
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            nvrc.wait_for_marker_in(&mut reader, MARKER, 30)
+        }));
+
+        assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 }
