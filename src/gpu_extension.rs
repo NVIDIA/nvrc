@@ -118,6 +118,24 @@ pub fn setup() {
     refresh_ldcache();
 }
 
+/// nvidia-ctk adds the nvidia-persistenced socket to the CDI spec only when it
+/// exists in `run` or `var/run` below its driver root, the read-only extension,
+/// so the Kata builder creates an empty `run/nvidia-persistenced` to bind onto.
+/// `run` gives the container path the monolithic image has. Must precede
+/// `nvidia-ctk cdi generate`.
+pub fn expose_persistenced_run_dir(src: &str) {
+    expose_persistenced_run_dir_in(present(), ROOT, src);
+}
+
+fn expose_persistenced_run_dir_in(present: bool, root: &str, src: &str) {
+    if !present {
+        return;
+    }
+    let dst = format!("{root}/run/nvidia-persistenced");
+    bind_over(src, &dst);
+    info!("gpu extension: bound {src} -> {dst}");
+}
+
 /// Add the extension's lib dir to the loader cache so kata-agent and the CDI
 /// hooks it runs resolve the GPU libraries without an inherited `LD_LIBRARY_PATH`.
 /// Base rootfs is read-only, so build on `/run` and bind over the cache.
@@ -157,7 +175,7 @@ fn bind_firmware_in(src: &str, dst: &str) {
 }
 
 /// Bind `src` (file or dir) onto `dst`. `dst` must already exist: the base
-/// rootfs is read-only, so the mountpoint is baked in at image build time.
+/// rootfs and the extension are read-only, so the image build creates it.
 fn bind_over(src: &str, dst: &str) {
     nix::mount::mount(Some(src), dst, None::<&str>, MsFlags::MS_BIND, None::<&str>)
         .or_panic(format_args!("bind {src} -> {dst}"));
@@ -314,6 +332,52 @@ mod tests {
         assert_eq!(fs::read_to_string(visible).unwrap(), "firmware");
 
         unmount(dst.path());
+    }
+
+    // === expose_persistenced_run_dir ===
+
+    #[test]
+    fn test_expose_persistenced_run_dir_skips_without_extension() {
+        // Reaching the bind would panic on these nonexistent paths.
+        expose_persistenced_run_dir_in(false, "/nonexistent", "/nonexistent/src");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "mount/mknod are foreign syscalls miri cannot emulate")]
+    #[should_panic(expected = "run/nvidia-persistenced: ENOENT")]
+    fn test_expose_persistenced_run_dir_panics_without_mount_point() {
+        // Needs no root: mount(2) fails on the missing target before the
+        // privilege check.
+        let root = TempDir::new().unwrap();
+        let src = TempDir::new().unwrap();
+        expose_persistenced_run_dir_in(
+            true,
+            root.path().to_str().unwrap(),
+            src.path().to_str().unwrap(),
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "root-gated: require_root re-execs the test binary via sudo, which miri cannot emulate"
+    )]
+    fn test_expose_persistenced_run_dir_binds_onto_mount_point() {
+        require_root();
+        let root = TempDir::new().unwrap();
+        let src = TempDir::new().unwrap();
+        let dst = root.path().join("run/nvidia-persistenced");
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.path().join("socket"), "").unwrap();
+
+        expose_persistenced_run_dir_in(
+            true,
+            root.path().to_str().unwrap(),
+            src.path().to_str().unwrap(),
+        );
+
+        assert!(dst.join("socket").exists());
+        unmount(&dst);
     }
 
     // === ldso_conf ===
