@@ -80,8 +80,8 @@ choice here.
 
 ### Critical Warnings
 
-1. **NEVER run `cargo test --lib`** - This specific test command can reboot
-   the system. Use `cargo test` without the `--lib` flag.
+1. **NEVER run `cargo test --lib`** - This specific test command can power
+   off the system. Use `cargo test` without the `--lib` flag.
 
 2. **Testing Constraints**:
    - Many tests require root privileges (`sudo`)
@@ -94,7 +94,8 @@ choice here.
    - DO NOT add error recovery mechanisms
    - Panics are designed to power off the VM safely
    - This prevents undefined states in confidential computing
-   - The orchestrator (Kubernetes/Kata) handles retries
+   - Whether the pod is started again is decided by the layers above the VM,
+     not by NVRC
 
 4. **Security Implications**:
    - Runs as PID 1 in confidential VMs

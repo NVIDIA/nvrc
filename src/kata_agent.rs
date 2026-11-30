@@ -67,7 +67,7 @@ fn kata_agent(path: &str, attester_variant: Option<&str>) {
 /// Drains `/dev/log` (bound in `main()` before fork) into `/run/syslog.log`.
 ///
 /// Uses `try_poll()` not `poll()`: this child inherits NVRC's power-off panic
-/// hook, and a transient drain I/O error must not reboot the VM while
+/// hook, and a transient drain I/O error must not power off the VM while
 /// kata-agent is still running (kata exit 255).
 fn syslog_loop(timeout_secs: u32) {
     let iterations = (timeout_secs as u64) * 2; // 500ms per iteration

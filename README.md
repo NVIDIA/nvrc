@@ -213,7 +213,8 @@ ephemeral confidential VMs:
   partial failures
 - **Confidential computing requires integrity**: Undefined states could leak
   secrets
-- **Orchestrator handles retries**: Kubernetes/Kata will reschedule the pod
+- **Retries are decided above the VM**: NVRC only powers off the VM; whether
+  the pod is started again is decided by the layers above it
 - **Simpler audit surface**: No complex recovery logic to verify
 
 ## Troubleshooting

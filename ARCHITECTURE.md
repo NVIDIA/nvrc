@@ -266,8 +266,8 @@ The minimal init system incorporates several targeted features to securely and
 efficiently bootstrap the Kata agent, including:
 
 * Verification of **dm-verity** hash
-* Any **userland panic** will result in a reboot of the VM, and consequently
-  trigger a Pod/Container(s) restart
+* Any **userland panic** powers off the VM. Whether the Pod or its containers
+  are started again is decided by the layers above the VM, not by NVRC
 * **Randomly generated user-group(s)** used for starting services like
   nvidia-persistenced
 * Running from a **read-only** root image, with writable state confined to
@@ -275,7 +275,7 @@ efficiently bootstrap the Kata agent, including:
 * After loading the signed drivers, the kernel module loading is disabled
   **`/proc/sys/kernel/modules_disabled`**, and only a reboot can enable it
 * The **CC mode** of all GPUs is checked, and if there is a mismatch, NVRC will
-  panic and trigger a reboot
+  panic and power off the VM
 * Several **seccomp filters** are added so that a hijacked NVRC cannot execute
   additional system calls
 * **NVRC** and other components are restricted via **cgroups** from consuming

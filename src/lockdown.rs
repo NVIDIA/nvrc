@@ -29,7 +29,7 @@ pub fn set_panic_hook() {
 }
 
 /// Internal: panic handler with configurable shutdown (for unit tests).
-/// Production uses power_off(); tests inject a no-op to avoid rebooting.
+/// Production uses power_off(); tests inject a no-op to avoid powering off.
 pub(crate) fn set_panic_hook_with<F: Fn() + Send + Sync + 'static>(shutdown: F) {
     panic::set_hook(Box::new(panic_hook(shutdown)));
 }
@@ -105,7 +105,7 @@ mod tests {
 
     #[test]
     fn test_power_off_function_exists() {
-        // Just verify power_off compiles - can't call it without rebooting!
+        // Just verify power_off compiles - calling it powers off the machine!
         let _: fn() = power_off;
     }
 
