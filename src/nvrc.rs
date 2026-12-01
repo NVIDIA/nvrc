@@ -27,6 +27,8 @@ pub struct NVRC {
     pub uvm_tools_enabled: bool,
     /// Enable DCGM exporter for GPU metrics
     pub dcgm_enabled: Option<bool>,
+    /// Start nvidia-imex. GBx00 and VRx00 platforms need it.
+    pub imex_enabled: bool,
 
     /// Tracked background daemons for health monitoring
     children: Vec<(String, Child)>,

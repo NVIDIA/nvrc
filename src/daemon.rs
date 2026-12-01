@@ -40,6 +40,11 @@ const FM_CONFIG: &str = "/usr/share/nvidia/nvswitch/fabricmanager.cfg";
 const FM_RUNTIME_CONFIG: &str = "/run/fabricmanager.cfg";
 const NVLSM_CONFIG: &str = "/usr/share/nvidia/nvlsm/nvlsm.conf";
 const DCGM_EXPORTER_COUNTERS: &str = "/etc/dcgm-exporter/default-counters.csv";
+const IMEX_CONFIG: &str = "/etc/nvidia-imex/config.cfg";
+const IMEX_NODES_CONFIG: &str = "/etc/nvidia-imex/nodes_config.cfg";
+const IMEX_RUNTIME_CONFIG: &str = "/run/nvidia-imex.cfg";
+/// nvidia-imex logs this line once the local daemon is ready.
+const IMEX_READY: &str = "GPU event successfully subscribed";
 
 /// FABRIC_MODE=0: full GPU passthrough, FM manages NVSwitches directly.
 pub const FABRIC_MODE_FULL: u8 = 0;
@@ -142,6 +147,45 @@ impl NVRC {
         }
     }
 
+    /// Starts nvidia-imex when nvrc.imex is set. CUDA fabric memory on GBx00
+    /// and VRx00 platforms requires the IMEX daemon. The config and node list
+    /// come from the gpu extension when one is present. The editable runtime
+    /// copy of the config stays on the writable /run tmpfs.
+    pub fn nv_imex(&mut self) {
+        if !self.imex_enabled {
+            return;
+        }
+        let imex_config = gpu_extension::path(IMEX_CONFIG);
+        fs::copy(&imex_config, IMEX_RUNTIME_CONFIG)
+            .or_panic(format_args!("copy {imex_config} to {IMEX_RUNTIME_CONFIG}"));
+        let nodes_config = gpu_extension::path(IMEX_NODES_CONFIG);
+        fs::metadata(&nodes_config).or_panic(format_args!("stat {nodes_config}"));
+        self.configure_imex(IMEX_RUNTIME_CONFIG, &nodes_config);
+        fs::set_permissions(IMEX_RUNTIME_CONFIG, fs::Permissions::from_mode(0o400))
+            .or_panic(format_args!("set permissions {IMEX_RUNTIME_CONFIG}"));
+        self.start_imex(&gpu_extension::path("/bin/nvidia-imex"));
+    }
+
+    fn start_imex(&mut self, bin: &str) {
+        self.spawn_daemon("nvidia-imex", bin, &["-c", IMEX_RUNTIME_CONFIG]);
+        self.wait_for_marker(IMEX_READY, 120);
+    }
+
+    /// DAEMONIZE=0 keeps nvidia-imex in the foreground. The health check then
+    /// tracks the process NVRC started. IMEX_NODE_CONFIG_FILE points at the
+    /// node list next to the config. LOG_USE_SYSLOG=1 sends the IMEX log to
+    /// syslog. NVRC forwards syslog to kmsg, where the readiness wait reads it.
+    fn configure_imex(&self, cfg_path: &str, nodes_config: &str) {
+        update_config_file(
+            cfg_path,
+            &[
+                ("DAEMONIZE", "0"),
+                ("IMEX_NODE_CONFIG_FILE", nodes_config),
+                ("LOG_USE_SYSLOG", "1"),
+            ],
+        );
+    }
+
     /// NVSwitch fabric manager is only needed for multi-GPU NVLink topologies.
     /// Disabled by default since most VMs have single GPUs.
     pub fn nv_fabricmanager(&mut self, fabric: FmFabric, fabric_mode: u8) {
@@ -188,7 +232,9 @@ impl NVRC {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::require_root;
     use rstest::rstest;
+    use serial_test::serial;
     use tempfile::TempDir;
 
     const CONNECTX: FmFabric = FmFabric::ConnectX {
@@ -232,6 +278,87 @@ mod tests {
         let mut nvrc = NVRC::default();
         nvrc.nv_hostengine();
         nvrc.health_checks();
+    }
+
+    #[test]
+    fn test_nv_imex_skipped_by_default() {
+        let mut nvrc = NVRC::default();
+        nvrc.nv_imex();
+        nvrc.health_checks();
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "root-gated: require_root re-execs the test binary via sudo, which miri cannot emulate"
+    )]
+    #[cfg_attr(not(miri), serial)]
+    fn test_start_imex_waits_for_the_ready_line() {
+        use std::io::Write;
+
+        require_root();
+        let _ = fs::remove_file(crate::syslog::SYSLOG_FILE_PATH);
+        let mut syslog = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(crate::syslog::SYSLOG_FILE_PATH)
+            .unwrap();
+        writeln!(syslog, "nvidia-imex: [INFO] [tid 1] {IMEX_READY}").unwrap();
+
+        let mut nvrc = NVRC::default();
+        nvrc.start_imex("/bin/true");
+        nvrc.health_checks();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "miri cannot emulate process spawn")]
+    fn test_start_imex_fails_when_requested_but_missing() {
+        let result = std::panic::catch_unwind(|| {
+            NVRC::default().start_imex("/nonexistent/nvidia-imex");
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "miri does not implement the copy syscalls")]
+    fn nv_imex_panics_without_the_stock_config() {
+        if std::path::Path::new(&gpu_extension::path(IMEX_CONFIG)).exists() {
+            return;
+        }
+        let err = std::panic::catch_unwind(|| {
+            let mut nvrc = NVRC::default();
+            nvrc.imex_enabled = true;
+            nvrc.nv_imex();
+        })
+        .unwrap_err();
+        assert!(err
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains(IMEX_RUNTIME_CONFIG));
+    }
+
+    #[test]
+    fn test_configure_imex_runs_in_the_foreground_with_the_node_list() {
+        use tempfile::NamedTempFile;
+
+        let tmpfile = NamedTempFile::new().unwrap();
+        let path = tmpfile.path().to_str().unwrap();
+        fs::write(
+            path,
+            "DAEMONIZE=1\nSERVER_PORT=50000\nLOG_USE_SYSLOG=0\nIMEX_NODE_CONFIG_FILE=/etc/nvidia-imex/nodes_config.cfg\n",
+        )
+        .unwrap();
+
+        let nodes = "/run/kata-extensions/gpu/etc/nvidia-imex/nodes_config.cfg";
+        NVRC::default().configure_imex(path, nodes);
+
+        let content = fs::read_to_string(path).unwrap();
+        assert!(content.contains("DAEMONIZE=0"));
+        assert!(content.contains(&format!("IMEX_NODE_CONFIG_FILE={nodes}")));
+        assert!(content.contains("LOG_USE_SYSLOG=1"));
+        assert!(content.contains("SERVER_PORT=50000"));
+        assert!(!content.contains("DAEMONIZE=1"));
+        assert!(!content.contains("LOG_USE_SYSLOG=0"));
     }
 
     #[test]

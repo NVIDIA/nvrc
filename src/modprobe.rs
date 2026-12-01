@@ -26,8 +26,22 @@ pub fn load(module: &str) {
     run(module, &[])
 }
 
-pub fn load_nvidia(nvlink: NvLink) {
-    run("nvidia", nvlink.module_params())
+/// Creates IMEX channel 0 when nvidia.ko loads. The driver creates no IMEX
+/// channel by default. Without one, CUDA fabric memory calls fail with
+/// insufficient permission.
+const IMEX_CHANNEL0: &str = "NVreg_CreateImexChannel0=1";
+
+pub fn load_nvidia(nvlink: NvLink, imex: bool) {
+    run("nvidia", &nvidia_params(nvlink, imex))
+}
+
+/// A GPU's NVLink peers can be in other VMs of the IMEX domain. With IMEX, a
+/// lone GPU keeps NVLink enabled.
+fn nvidia_params(nvlink: NvLink, imex: bool) -> Vec<&'static str> {
+    if imex {
+        return vec![IMEX_CHANNEL0];
+    }
+    nvlink.module_params().to_vec()
 }
 
 /// For drivers that may be built into the kernel. modprobe fails for those
@@ -180,5 +194,20 @@ mod tests {
                 "NVreg_NvLinkDisable=1"
             ]
         );
+    }
+
+    #[test]
+    fn test_nvidia_params_create_imex_channel0_only_with_imex() {
+        assert!(nvidia_params(NvLink::Enabled, false).is_empty());
+        assert_eq!(nvidia_params(NvLink::Enabled, true), [IMEX_CHANNEL0]);
+    }
+
+    #[test]
+    fn test_nvidia_params_imex_keeps_nvlink_on_a_lone_gpu() {
+        assert_eq!(
+            nvidia_params(NvLink::Disabled, false),
+            ["NVreg_NvLinkDisable=1"]
+        );
+        assert_eq!(nvidia_params(NvLink::Disabled, true), [IMEX_CHANNEL0]);
     }
 }

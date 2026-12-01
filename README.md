@@ -118,6 +118,9 @@ only after Fabric Manager has connected to it and synced partitions, so FM
 configured implies NVLSM master, and a wait for NVLSM before FM starts never
 ends.
 
+nvidia-imex is waited for on `GPU event successfully subscribed`. NVRC sets
+`LOG_USE_SYSLOG=1` in the IMEX runtime config.
+
 ## Kernel Parameters
 
 Hardware selects the operating mode. Kernel parameters configure logging and
@@ -156,6 +159,7 @@ skips setup.
 | --------------------------- | --------------------------------------- | -------- | -------------------------------------------------------------------------------------------------- |
 | `nvrc.uvm.persistence.mode` | `on/off`, `true/false`, `1/0`, `yes/no` | `true`   | UVM persistence mode keeps unified memory state across CUDA context teardowns.                     |
 | `nvrc.dcgm`                 | `on/off`, `true/false`, `1/0`, `yes/no` | `false`  | Enable DCGM (Data Center GPU Manager) for telemetry and health monitoring.                         |
+| `nvrc.imex`                 | `on/off`, `true/false`, `1/0`, `yes/no` | `false`  | Start nvidia-imex, needed for NVLink fabric memory on GBx00 and VRx00. Fails if config is missing. |
 
 ### CDI specs
 
@@ -198,6 +202,16 @@ nvrc.dcgm=on nvrc.log=info
 ```text
 nvrc.log=debug
 ```
+
+**IMEX platforms (GBx00, VRx00):**
+
+```text
+nvrc.imex=on
+```
+
+`nvidia-ctk cdi generate --mode=imex` writes the IMEX channel spec to
+`/var/run/cdi/nvidia-imex.yaml`. A container that uses fabric memory requests
+`nvidia.com/imex-channel=0` in addition to its `nvidia.com/gpu` devices.
 
 ## Build
 

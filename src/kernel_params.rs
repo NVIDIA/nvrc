@@ -71,6 +71,10 @@ impl NVRC {
                     debug!("nvrc.uvm.tools: {}", self.uvm_tools_enabled);
                 }
                 "nvrc.dcgm" => nvrc_dcgm(v, self),
+                "nvrc.imex" => {
+                    self.imex_enabled = parse_boolean(v);
+                    debug!("nvrc.imex: {}", self.imex_enabled);
+                }
 
                 "nvrc.smi.srs" => nvidia_smi_srs(v, self)?,
                 "nvrc.smi.lgc" => self.nvidia_smi_lgc = Some(parse_u32(k, "frequency", v)?),
@@ -312,6 +316,22 @@ mod tests {
 
         uvm_persistenced_mode("True", &mut c);
         assert_eq!(c.uvm_persistence_mode, Some(true));
+    }
+
+    #[test]
+    fn imex_defaults_to_disabled() {
+        for cmdline in ["", "nvrc.imex", "nvrc.imex=", "nvrc.imex=0", "nvrc.dcgm=1"] {
+            let mut nvrc = NVRC::default();
+            nvrc.process_kernel_params(Some(cmdline));
+            assert!(!nvrc.imex_enabled, "{cmdline}");
+        }
+    }
+
+    #[test]
+    fn imex_is_enabled_on_the_command_line() {
+        let mut nvrc = NVRC::default();
+        nvrc.process_kernel_params(Some("nvrc.imex=on"));
+        assert!(nvrc.imex_enabled);
     }
 
     #[test]

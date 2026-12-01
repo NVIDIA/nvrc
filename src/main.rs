@@ -5,7 +5,7 @@ use ::NVRC::daemon::{FmFabric, FABRIC_MODE_FULL, FABRIC_MODE_SHARED};
 use ::NVRC::kata_agent::{self, SYSLOG_POLL_FOREVER as POLL_FOREVER};
 use ::NVRC::mode::{Fabric, Mode};
 use ::NVRC::nvrc::NVRC;
-use ::NVRC::toolkit::nvidia_ctk_cdi;
+use ::NVRC::toolkit::{nvidia_ctk_cdi, nvidia_ctk_imex_cdi};
 use ::NVRC::{
     gpu_extension, guest_extension_image, hash, init, kmsg, lockdown, mode, modprobe, mount, net,
     nic_cdi, syslog,
@@ -26,6 +26,7 @@ fn mode_gpu(init: &mut NVRC, fabric: Option<Fabric>, topology: &Topology) {
         start_fabric(init, fabric, FABRIC_MODE_FULL, topology);
     }
 
+    init.nv_imex();
     init.nvidia_persistenced();
 
     init.nvidia_smi_lmc();
@@ -35,6 +36,9 @@ fn mode_gpu(init: &mut NVRC, fabric: Option<Fabric>, topology: &Topology) {
     init.nv_hostengine();
     init.dcgm_exporter();
     nvidia_ctk_cdi();
+    if init.imex_enabled {
+        nvidia_ctk_imex_cdi();
+    }
     init.nvidia_smi_srs();
     init.health_checks();
 }
@@ -84,7 +88,7 @@ fn main() {
 
     let mode = mode::select(&topology);
     if let Some(nvlink) = mode.nvidia_driver() {
-        modprobe::load_nvidia(nvlink);
+        modprobe::load_nvidia(nvlink, init.imex_enabled);
     }
     match mode {
         Mode::Cpu => info!("executing cpu mode"),
