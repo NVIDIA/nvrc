@@ -176,6 +176,12 @@ is temporary: once
 (NVIDIA/nvidia-container-toolkit#2197), NVRC runs that, as it does for the
 GPUs.
 
+`nvrc.dcgm=on` also starts the exporter with
+`--pci-mapping-file /run/kata-containers/pci-map`. kata-agent writes that file
+once a container holds a passed-through device: the VM's host to guest PCI
+address pairs, one per line. The exporter re-reads it on every scrape, so the
+metrics of each GPU include its host PCI address without a restart.
+
 ### Example Configurations
 
 Mode selection is automatic: assign GPUs for GPU services, or fabric management
