@@ -49,7 +49,10 @@ fn mode_gpu(init: &mut NVRC, fabric: Option<Fabric>, topology: &Topology) {
 /// both on the GUID of the management port.
 fn start_fabric(init: &mut NVRC, fabric: Fabric, fabric_mode: u8, topology: &Topology) {
     match fabric {
-        Fabric::DirectNvSwitch => init.nv_fabricmanager(FmFabric::DirectNvSwitch, fabric_mode),
+        Fabric::DirectNvSwitch => {
+            let generation = mode::direct_switch_generation(topology);
+            init.nv_fabricmanager(FmFabric::DirectNvSwitch(generation), fabric_mode)
+        }
         Fabric::ConnectX => {
             // A port has a GUID only after the RDMA drivers have registered
             // the management PFs.

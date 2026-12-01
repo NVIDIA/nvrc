@@ -41,7 +41,7 @@ flowchart TD
     
     CPUMode --> CPUSteps[• Skip GPU initialization]
     
-    NVL4Mode --> NVL4Steps[• Load nvidia.ko<br/>• Start fabric-mgr greedy<br/>• Health checks]
+    NVL4Mode --> NVL4Steps["• Load nvidia.ko<br/>• Start fabric-mgr greedy<br/>• No rail policy on A100 (LR10)<br/>• Health checks"]
     
     NVL5Mode --> NVL5Steps[• Load mlx5_ib ib_umad rdma_ucm<br/>• Select management-port GUID<br/>• Start nvlsm<br/>• Start fabric-mgr symmetric<br/>• Health checks]
     

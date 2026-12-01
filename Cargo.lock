@@ -313,7 +313,7 @@ dependencies = [
 [[package]]
 name = "pcilibs-rs"
 version = "0.1.0"
-source = "git+https://github.com/kata-containers/pcilibs-rs?rev=6e8af53fc19774e46dd9dc90902d7fa6a5afee8c#6e8af53fc19774e46dd9dc90902d7fa6a5afee8c"
+source = "git+https://github.com/kata-containers/pcilibs-rs?rev=5c2a04f1d0f65d0cd0361409529bccdeb4979673#5c2a04f1d0f65d0cd0361409529bccdeb4979673"
 dependencies = [
  "libc",
  "nix",
