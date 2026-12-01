@@ -9,7 +9,7 @@ use crate::modprobe::NvLink;
 use log::{debug, info};
 use pcilibs_rs::{
     nvlink::NVIDIA,
-    platform::{self, FabricInterface, Topology},
+    platform::{self, FabricInterface, NvSwitchGeneration, Topology},
     Sysfs,
 };
 use std::num::NonZeroUsize;
@@ -69,6 +69,17 @@ pub fn select(topology: &Topology) -> Mode {
     mode
 }
 
+/// The generation of the VM's direct NVSwitches. Fabric Manager is
+/// configured per generation.
+pub fn direct_switch_generation(topology: &Topology) -> NvSwitchGeneration {
+    topology.switch_generation().unwrap_or_else(|| {
+        panic!(
+            "direct NVSwitches of no single known generation: {:x?}",
+            topology.switches
+        )
+    })
+}
+
 /// The GUID of the port NVLSM and FM use: the first SM-enabled port of a
 /// management PF, ordered by PCI address and then port number. Call it after
 /// the RDMA drivers are loaded, because the ports do not exist before that.
@@ -91,7 +102,7 @@ pub fn management_port_guid(topology: &Topology, sysfs: &Sysfs) -> String {
 mod tests {
     use super::*;
     use crate::test_utils::add_ib_port;
-    use pcilibs_rs::testfs::{fake, Fake};
+    use pcilibs_rs::testfs::{fake, Fake, A100_NVSWITCH, H100_NVSWITCH};
     use rstest::rstest;
     use std::fs;
 
@@ -126,6 +137,7 @@ mod tests {
     #[case(8, 0, 0, gpu(None, 8))]
     #[case(0, 4, 0, Mode::ServiceVm(Fabric::DirectNvSwitch))]
     #[case(8, 4, 0, gpu(Some(Fabric::DirectNvSwitch), 8))]
+    #[case(8, 6, 0, gpu(Some(Fabric::DirectNvSwitch), 8))]
     #[case(0, 1, 0, Mode::ServiceVm(Fabric::DirectNvSwitch))]
     #[case(1, 1, 0, gpu(Some(Fabric::DirectNvSwitch), 1))]
     #[case(2, 2, 0, gpu(Some(Fabric::DirectNvSwitch), 2))]
@@ -153,6 +165,28 @@ mod tests {
             f.add_connectx(&format!("0000:03:00.{i}"), i % 2 == 0);
         }
         assert_eq!(detect(&f.sysfs), expected);
+    }
+
+    #[rstest]
+    #[case::hgx_a100(A100_NVSWITCH, NvSwitchGeneration::Lr10)]
+    #[case::hgx_h100(H100_NVSWITCH, NvSwitchGeneration::Ls10)]
+    fn direct_switch_generation_follows_the_device_id(
+        #[case] device: u16,
+        #[case] generation: NvSwitchGeneration,
+    ) {
+        let f = fake();
+        for i in 0..6 {
+            f.add_nvswitch(&format!("0000:02:{i:02x}.0"), device);
+        }
+        assert_eq!(direct_switch_generation(&discover(&f.sysfs)), generation);
+    }
+
+    #[test]
+    #[should_panic(expected = "direct NVSwitches of no single known generation")]
+    fn unlisted_switch_id_stops_the_boot() {
+        let f = fake();
+        f.add_nvswitch("0000:02:00.0", 0x1234);
+        direct_switch_generation(&discover(&f.sysfs));
     }
 
     #[test]
