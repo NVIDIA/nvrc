@@ -345,16 +345,26 @@ jobs:
         run: |
           set -euxo pipefail
 
+          REKOR_VERSION=v1.6.5
+          REKOR_COMMIT=a33fe44769f404932434f452644096ccf70861fc
           ASSET=rekor-cli-linux-amd64
-          gh release download --repo sigstore/rekor --pattern "${ASSET}" --dir . --clobber
-          gh release download --repo sigstore/rekor --pattern "${ASSET}-keyless.sigstore.json" --dir . --clobber
+          REKOR_DIR=$(mktemp -d "${RUNNER_TEMP}/rekor.XXXXXX")
+          gh release download "${REKOR_VERSION}" --repo sigstore/rekor \
+            --pattern "${ASSET}" --pattern "${ASSET}.sigstore.json" --dir "${REKOR_DIR}"
+
+          # This release signs its bundles with the Sigstore release key.
+          curl --fail --silent --show-error --location \
+            "https://raw.githubusercontent.com/sigstore/rekor/${REKOR_COMMIT}/release/release-cosign.pub" \
+            --output "${REKOR_DIR}/rekor-release.pub"
+          (cd "${REKOR_DIR}" && sha256sum -c - <<'EOF'
+          f4cea466e5e887a45da5031757fa1d32655d83420639dc1758749b744179f126  rekor-release.pub
+          EOF
+          )
           cosign verify-blob \
-            --bundle "${ASSET}-keyless.sigstore.json" \
-            --certificate-identity "keyless@projectsigstore.iam.gserviceaccount.com" \
-            --certificate-oidc-issuer "https://accounts.google.com" \
-            "${ASSET}"
-          chmod +x "${ASSET}"
-          sudo mv "${ASSET}" /usr/local/bin/rekor-cli
+            --key "${REKOR_DIR}/rekor-release.pub" \
+            --bundle "${REKOR_DIR}/${ASSET}.sigstore.json" \
+            "${REKOR_DIR}/${ASSET}"
+          sudo install -m 0755 "${REKOR_DIR}/${ASSET}" /usr/local/bin/rekor-cli
 
       - name: Install SLSA verifier
         uses: slsa-framework/slsa-verifier/actions/installer@ea584f4502babc6f60d9bc799dbbb13c1caa9ee6
