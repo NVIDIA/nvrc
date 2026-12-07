@@ -65,9 +65,7 @@ flowchart TD
 ## Hardware discovery
 
 NVRC uses pcilibs-rs so guest startup and kata-device-provisioner share one PCI
-classification. The dependency is pinned to a commit on pcilibs-rs `main` for
-reproducible builds, with only Linux `std` access enabled; firmware CC access is
-not enabled.
+classification. NVRC enables the `std` feature for Linux sysfs access.
 
 Assigned device roles choose startup without assuming a full board's GPU or
 management-PF count:
