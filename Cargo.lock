@@ -312,9 +312,9 @@ dependencies = [
 
 [[package]]
 name = "pcilibs-rs"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acf7d891170661b921ab6cd2a4fd80ca9ffc8dbd1c40674555fadef6965e817"
+checksum = "e1990723f4921d5eaee6d3a3cd8d2936c0e67ab104c2886ce6892350d3f3e6ea"
 dependencies = [
  "libc",
  "nix",
