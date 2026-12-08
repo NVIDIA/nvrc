@@ -25,6 +25,7 @@ use std::fs;
 use crate::execute::foreground;
 use crate::kernel_params::kernel_cmdline;
 use crate::macros::ResultExt;
+use crate::selinux;
 
 const SYS_BLOCK: &str = "/sys/block";
 /// Extension mount tree (`<MOUNT_BASE>/<name>`); source of truth for
@@ -55,8 +56,10 @@ pub fn mount_all() {
     let cmdline = kernel_cmdline().or_panic("read kernel command line");
     let params = parse_extensions(cmdline);
     let devices = discover_extensions(SYS_BLOCK);
+    // The policy must be loaded before the kernel accepts `context=`.
+    let contexts = selinux::setup(cmdline);
     for (name, dev, verity) in plan_mounts(&params, &devices) {
-        mount_extension(name, dev, verity);
+        mount_extension(name, dev, verity, contexts.mount_data(name).as_deref());
     }
 }
 
@@ -89,7 +92,7 @@ fn plan_mounts<'a>(
         .collect()
 }
 
-fn mount_extension(name: &str, dev: &str, params: &VerityParams) {
+fn mount_extension(name: &str, dev: &str, params: &VerityParams, mount_data: Option<&str>) {
     let (data, hash) = find_partitions(SYS_BLOCK, dev);
 
     let dm_name = format!("{EXTENSION_PREFIX}{name}");
@@ -106,7 +109,7 @@ fn mount_extension(name: &str, dev: &str, params: &VerityParams) {
         target.as_str(),
         Some("erofs"),
         flags,
-        None::<&str>,
+        mount_data,
     )
     .or_panic(format_args!(
         "mount extension {name} ({mapper}) on {target}"
