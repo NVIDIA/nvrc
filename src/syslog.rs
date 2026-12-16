@@ -12,7 +12,7 @@ use log::debug;
 use nix::poll::{PollFd, PollFlags, PollTimeout};
 use once_cell::sync::OnceCell;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixDatagram;
@@ -29,6 +29,9 @@ static SYSLOG: OnceCell<UnixDatagram> = OnceCell::new();
 /// Mutex protects concurrent writes from multiple poll() calls.
 static LOGFILE: OnceCell<Mutex<File>> = OnceCell::new();
 
+/// Bound socket-error retry delays so callers can recheck deadlines and daemon health.
+pub const MAX_POLL_WAIT: Duration = Duration::from_millis(500);
+
 const DEV_LOG: &str = "/dev/log";
 const SYSLOG_FILE: &str = "/run/syslog.log";
 
@@ -36,7 +39,7 @@ const SYSLOG_FILE: &str = "/run/syslog.log";
 pub const SYSLOG_FILE_PATH: &str = SYSLOG_FILE;
 
 /// Create and bind a Unix datagram socket at the given path.
-fn bind(path: &Path) -> std::io::Result<UnixDatagram> {
+fn bind(path: &Path) -> io::Result<UnixDatagram> {
     let sock = UnixDatagram::bind(path)?;
     // poll and recv are not atomic: a blocking recv could hang.
     sock.set_nonblocking(true)?;
@@ -44,29 +47,27 @@ fn bind(path: &Path) -> std::io::Result<UnixDatagram> {
 }
 
 /// Wait up to `timeout` for the socket to have a message queued.
-fn readable(sock: &UnixDatagram, timeout: PollTimeout) -> std::io::Result<bool> {
+fn readable(sock: &UnixDatagram, timeout: PollTimeout) -> io::Result<bool> {
     let mut fds = [PollFd::new(sock.as_fd(), PollFlags::POLLIN)];
-    nix::poll::poll(&mut fds, timeout).map_err(std::io::Error::from)?;
+    nix::poll::poll(&mut fds, timeout).map_err(io::Error::from)?;
     ready(fds[0].revents())
 }
 
 /// Interpret poll events. A broken socket is an error, not "no message", so
 /// callers back off instead of spinning on a socket that never blocks.
-fn ready(revents: Option<PollFlags>) -> std::io::Result<bool> {
+fn ready(revents: Option<PollFlags>) -> io::Result<bool> {
     let revents = revents.unwrap_or_else(PollFlags::empty);
     if revents.contains(PollFlags::POLLIN) {
         return Ok(true);
     }
     if revents.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
-        return Err(std::io::Error::other(format!(
-            "syslog socket poll: {revents:?}"
-        )));
+        return Err(io::Error::other(format!("syslog socket poll: {revents:?}")));
     }
     Ok(false)
 }
 
 /// Read one message, waiting up to `timeout` for it to arrive.
-fn poll_socket(sock: &UnixDatagram, timeout: PollTimeout) -> std::io::Result<Option<String>> {
+fn poll_socket(sock: &UnixDatagram, timeout: PollTimeout) -> io::Result<Option<String>> {
     if !readable(sock, timeout)? {
         return Ok(None);
     }
@@ -75,81 +76,84 @@ fn poll_socket(sock: &UnixDatagram, timeout: PollTimeout) -> std::io::Result<Opt
     let mut buf = [0u8; 4096];
     let len = match sock.recv_from(&mut buf) {
         Ok((len, _)) => len,
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
         Err(e) => return Err(e),
     };
     let msg = String::from_utf8_lossy(&buf[..len]);
     Ok(Some(strip_priority(msg.trim_end()).to_string()))
 }
 
-/// Poll the global /dev/log socket, logging any message via trace!().
-/// Lazily initializes /dev/log on first call. Drains one message per call;
-/// the handoff loop's 500ms cadence rate-limits syslog flooding.
-pub fn poll() {
-    use crate::macros::ResultExt;
-    poll_at(Path::new(DEV_LOG), PollTimeout::ZERO).or_panic("syslog poll");
+fn socket() -> io::Result<&'static UnixDatagram> {
+    SYSLOG.get_or_try_init(|| bind(Path::new(DEV_LOG)))
 }
 
-/// Best-effort [`poll`]: errors are ignored, as in the handoff loop where
-/// they must not power off the VM.
-pub fn try_poll() {
-    try_poll_for(Duration::ZERO);
-}
-
-/// [`try_poll`] that waits up to `timeout` for a message. Sleeps instead if
-/// syslog is broken, so callers never busy-loop.
-pub fn try_poll_for(timeout: Duration) {
-    poll_for_at(Path::new(DEV_LOG), timeout);
-}
-
-fn poll_for_at(path: &Path, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    let wait = PollTimeout::try_from(timeout).unwrap_or(PollTimeout::MAX);
-    if poll_at(path, wait).is_err() {
-        // Only the time the failed poll left over, so the wait never doubles.
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-    }
-}
-
-/// Internal: poll a specific socket path (for unit tests).
-/// Production code uses poll() which hardcodes /dev/log.
-fn poll_at(path: &Path, timeout: PollTimeout) -> std::io::Result<()> {
-    if path == Path::new(DEV_LOG) {
-        forward_next(SYSLOG.get_or_try_init(|| bind(path))?, timeout)
-    } else {
-        // For testing: create a one-shot socket (caller manages lifecycle)
-        forward_next(&bind(path)?, timeout)
-    }
-}
-
-/// Move one pending message, if any arrives within `timeout`, into the log file.
-fn forward_next(sock: &UnixDatagram, timeout: PollTimeout) -> std::io::Result<()> {
-    poll_socket(sock, timeout)?.map_or(Ok(()), |msg| forward_message(&msg))
-}
-
-/// Write syslog message to persistent file for daemon synchronization.
-/// Daemons like nvidia-persistenced signal readiness via syslog. File-based
-/// approach works regardless of log level and survives for post-mortem debugging.
-fn forward_message(msg: &str) -> std::io::Result<()> {
-    let logfile = LOGFILE.get_or_try_init(|| {
+fn logfile() -> io::Result<&'static Mutex<File>> {
+    LOGFILE.get_or_try_init(|| {
         OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600) // Restrict to owner only
             .open(SYSLOG_FILE)
             .map(Mutex::new)
-    })?;
+    })
+}
 
-    let mut file = logfile
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    writeln!(file, "{}", msg)?;
-    file.flush()?;
+/// Read one message, waiting up to `timeout`. A socket error sleeps out the
+/// timeout: no message was consumed, so retrying at once would busy-loop.
+fn receive(sock: io::Result<&UnixDatagram>, timeout: Duration) -> io::Result<Option<String>> {
+    let deadline = Instant::now() + timeout;
+    let wait = PollTimeout::try_from(timeout).unwrap_or(PollTimeout::MAX);
+    sock.and_then(|sock| poll_socket(sock, wait))
+        .inspect_err(|_| std::thread::sleep(deadline.saturating_duration_since(Instant::now())))
+}
 
-    // Also log when debug enabled - may appear in dmesg depending on logger config
-    debug!("{}", msg);
+fn append(file: &Mutex<File>, msg: &str) -> io::Result<()> {
+    debug!("{msg}");
+    let mut file = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    writeln!(file, "{msg}")?;
+    file.flush()
+}
 
-    Ok(())
+/// Poll the global /dev/log socket, appending any message to the log file.
+pub fn poll() {
+    use crate::macros::ResultExt;
+    receive(socket(), Duration::ZERO)
+        .and_then(|msg| msg.map_or(Ok(()), |msg| append(logfile()?, &msg)))
+        .or_panic("syslog poll");
+}
+
+/// Best-effort [`poll`] that waits up to `timeout` for a message. Errors are
+/// ignored, and a broken socket is slept on, so callers never busy-loop.
+pub fn try_poll_for(timeout: Duration) {
+    if let Ok(Some(msg)) = receive(socket(), timeout) {
+        let _ = logfile().and_then(|file| append(file, &msg));
+    }
+}
+
+/// Drain the syslog socket (bound in `main()` before fork) after agent handoff.
+/// Errors must not invoke the inherited VM power-off hook.
+pub fn drain(timeout: Option<Duration>) {
+    if let Some(sock) = SYSLOG.get() {
+        drain_into(sock, logfile().ok(), timeout);
+    }
+}
+
+fn drain_into(sock: &UnixDatagram, file: Option<&Mutex<File>>, timeout: Option<Duration>) {
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    loop {
+        let wait = match deadline {
+            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                Some(remaining) => remaining.min(MAX_POLL_WAIT),
+                None => return,
+            },
+            None => MAX_POLL_WAIT,
+        };
+        // The step is the only bound on how fast daemons grow /run/syslog.log.
+        std::thread::sleep(wait);
+        if let (Ok(Some(msg)), Some(file)) = (receive(Ok(sock), Duration::ZERO), file) {
+            let _ = append(file, &msg);
+        }
+    }
 }
 
 /// Strip the syslog priority prefix <N> from a message.
@@ -349,22 +353,6 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
-    // === poll_at tests ===
-
-    #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "fork/socket syscalls are foreign functions miri cannot emulate"
-    )]
-    fn test_poll_at_custom_path() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("custom.sock");
-
-        // poll_at with non-/dev/log path binds a one-shot socket
-        let result = poll_at(&path, PollTimeout::ZERO);
-        assert!(result.is_ok());
-    }
-
     #[test]
     #[cfg_attr(
         miri,
@@ -382,30 +370,76 @@ mod tests {
         miri,
         ignore = "fork/socket syscalls are foreign functions miri cannot emulate"
     )]
-    fn test_try_poll_swallows_errors() {
+    fn test_try_poll_for_swallows_errors() {
         // /dev/log may be foreign (bind fails) or already ours; both must be
-        // non-fatal for the best-effort drain.
-        try_poll();
+        // non-fatal while waiting for a readiness marker.
         try_poll_for(Duration::ZERO);
     }
 
-    // A private socket path keeps these independent of live /dev/log traffic.
-    #[rstest]
-    #[case::idle_socket("sock")]
-    #[case::bind_failure("missing-dir/sock")]
-    #[cfg_attr(
-        miri,
-        ignore = "fork/socket syscalls are foreign functions miri cannot emulate"
-    )]
-    fn test_poll_for_at_waits_out_the_timeout(#[case] rel: &str) {
-        let tmp = TempDir::new().unwrap();
+    fn log_file(tmp: &TempDir) -> (PathBuf, Mutex<File>) {
+        let path = tmp.path().join("syslog.log");
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        (path, Mutex::new(file))
+    }
+
+    fn assert_waited(start: Instant, timeout: Duration) {
+        assert!(start.elapsed() >= timeout);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_receive_backs_off_after_bind_error() {
+        let start = Instant::now();
+        let result = receive(
+            Err(io::ErrorKind::NotFound.into()),
+            Duration::from_millis(100),
+        );
+
+        assert!(result.is_err());
+        assert_waited(start, Duration::from_millis(100));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Unix socket syscalls cannot be emulated")]
+    fn test_receive_backs_off_after_receive_error() {
+        use std::os::fd::OwnedFd;
+
+        let sock = UnixDatagram::from(OwnedFd::from(File::open("/dev/null").unwrap()));
 
         let start = Instant::now();
-        poll_for_at(&tmp.path().join(rel), Duration::from_millis(100));
-        let elapsed = start.elapsed();
+        assert!(receive(Ok(&sock), Duration::from_millis(100)).is_err());
+        assert_waited(start, Duration::from_millis(100));
+    }
 
-        assert!(elapsed >= Duration::from_millis(100));
-        assert!(elapsed < Duration::from_secs(5));
+    // The child inherits the power-off panic hook, so a socket error must
+    // neither panic (kata exit 255) nor spin.
+    #[test]
+    #[cfg_attr(miri, ignore = "Unix socket syscalls cannot be emulated")]
+    fn test_drain_into_survives_receive_errors() {
+        use std::os::fd::OwnedFd;
+
+        let sock = UnixDatagram::from(OwnedFd::from(File::open("/dev/null").unwrap()));
+
+        let start = Instant::now();
+        drain_into(&sock, None, Some(Duration::from_millis(100)));
+        assert_waited(start, Duration::from_millis(100));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Unix socket syscalls cannot be emulated")]
+    fn test_drain_into_appends_to_log_file() {
+        let (tmp, path, sock) = server();
+        let (log_path, logfile) = log_file(&tmp);
+        send(&path, b"<6>fabric event");
+
+        drain_into(&sock, Some(&logfile), Some(Duration::from_millis(100)));
+
+        assert_eq!(poll_socket(&sock, NO_WAIT).unwrap(), None);
+        assert_eq!(std::fs::read_to_string(log_path).unwrap(), "fabric event\n");
     }
 
     // Serialized with the kmsg test that removes and recreates the same file.
@@ -415,7 +449,7 @@ mod tests {
         ignore = "root-gated: require_root re-execs the test binary via sudo, which miri cannot emulate"
     )]
     #[cfg_attr(not(miri), serial)]
-    fn test_forward_message_appends_to_syslog_file() {
+    fn test_append_to_syslog_file() {
         crate::test_utils::require_root();
         // Nonce keeps the assertion honest against /run/syslog.log contents
         // accumulated by earlier runs on the same machine.
@@ -423,8 +457,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let marker = format!("<test> forward_message smoke {nonce}");
-        forward_message(&marker).unwrap();
+        let marker = format!("<test> append smoke {nonce}");
+        append(logfile().unwrap(), &marker).unwrap();
         let content = std::fs::read_to_string(SYSLOG_FILE).unwrap();
         assert!(content.contains(&marker));
     }

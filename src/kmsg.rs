@@ -78,9 +78,6 @@ pub fn open_kmsg(path: &str) -> BufReader<File> {
     BufReader::new(file)
 }
 
-/// Cap on one syslog wait: the file can also be appended to directly.
-const MAX_WAIT: Duration = Duration::from_millis(500);
-
 impl NVRC {
     /// Block until `marker` appears in /dev/kmsg or `timeout_secs` expires.
     pub fn wait_for_marker(&mut self, marker: &str, timeout_secs: u32) {
@@ -114,7 +111,7 @@ impl NVRC {
                 // EOF, WouldBlock or error: no new line yet.
                 _ => {
                     self.health_checks();
-                    crate::syslog::try_poll_for(remaining.min(MAX_WAIT));
+                    crate::syslog::try_poll_for(remaining.min(crate::syslog::MAX_POLL_WAIT));
                 }
             }
         }

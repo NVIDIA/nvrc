@@ -8,7 +8,6 @@ use rlimit::{setrlimit, Resource};
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
-use std::thread::sleep;
 use std::time::Duration;
 
 const KATA_AGENT_PATH: &str = "/usr/bin/kata-agent";
@@ -17,10 +16,6 @@ const KATA_AGENT_PATH: &str = "/usr/bin/kata-agent";
 /// [`gpu_extension::ATTESTER_VARIANT_NVIDIA`] when the GPU extension is present, unset
 /// otherwise. Contract shared with kata-agent (`src/agent/src/main.rs`).
 const ATTESTER_VARIANT_ENV: &str = "KATA_ATTESTER_VARIANT";
-
-/// Syslog polling runs indefinitely in production—VM lifetime measured in hours/days,
-/// not the 136 years this represents. Using u32::MAX avoids overflow concerns.
-pub const SYSLOG_POLL_FOREVER: u32 = u32::MAX;
 
 /// OOM score adjustment for kata-agent. Value of -997 makes it nearly unkillable,
 /// ensuring VM stability even under memory pressure. Range is -1000 (never kill) to 1000 (always kill first).
@@ -64,34 +59,20 @@ fn kata_agent(path: &str, attester_variant: Option<&str>) {
     exec_agent(path, attester_variant);
 }
 
-/// Drains `/dev/log` (bound in `main()` before fork) into `/run/syslog.log`.
-///
-/// Uses `try_poll()` not `poll()`: this child inherits NVRC's power-off panic
-/// hook, and a transient drain I/O error must not power off the VM while
-/// kata-agent is still running (kata exit 255).
-fn syslog_loop(timeout_secs: u32) {
-    let iterations = (timeout_secs as u64) * 2; // 500ms per iteration
-    for _ in 0..iterations {
-        sleep(Duration::from_millis(500));
-        crate::syslog::try_poll();
-    }
-}
-
 /// Parent execs kata-agent (becoming it), child stays as syslog poller.
 /// This way kata-agent inherits our PID and becomes the main guest process.
 /// Timeout parameter allows tests to verify the fork/syslog logic exits cleanly
-pub fn fork_agent(timeout_secs: u32) {
+pub fn fork_agent(timeout: Option<Duration>) {
     // SAFETY: fork() is safe here because:
     // 1. We are PID 1 with no other threads (single-threaded process)
     // 2. Parent immediately execs kata-agent (no shared state issues)
-    // 3. Child only calls async-signal-safe functions (syslog::try_poll, sleep)
-    // 4. No locks or mutexes exist that could deadlock in child
+    // 3. No locks are held across fork, so the child's log writes cannot deadlock
     match unsafe { fork() }.expect("fork agent") {
         ForkResult::Parent { .. } => {
             kata_agent(KATA_AGENT_PATH, gpu_extension::attester_variant());
         }
         ForkResult::Child => {
-            syslog_loop(timeout_secs);
+            crate::syslog::drain(timeout);
         }
     }
 }
@@ -237,30 +218,13 @@ mod tests {
         miri,
         ignore = "fork/socket syscalls are foreign functions miri cannot emulate"
     )]
-    fn test_syslog_loop_timeout_and_kata_exit_255_regression() {
-        // Two 500ms iterations. A drain error (here EADDRINUSE on /dev/log)
-        // must not panic and power off the VM (kata exit 255).
-        let start = std::time::Instant::now();
-        syslog_loop(1);
-        let elapsed = start.elapsed();
-
-        // The upper bound only catches a hang.
-        assert!(elapsed.as_millis() >= 1000);
-        assert!(elapsed.as_millis() < 5000);
-    }
-
-    #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "fork/socket syscalls are foreign functions miri cannot emulate"
-    )]
     #[cfg_attr(not(miri), serial)]
     fn test_fork_agent_with_timeout() {
         require_root();
 
         // fork_agent forks again: its parent panics on the missing agent
         // (exit 1), its child (timeout 0) exits at once.
-        let status = in_forked_child(|| fork_agent(0));
+        let status = in_forked_child(|| fork_agent(Some(Duration::ZERO)));
         assert!(matches!(status, WaitStatus::Exited(_, 1)), "{status:?}");
     }
 }
