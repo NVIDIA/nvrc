@@ -3,10 +3,11 @@
 
 //! Minimal syslog sink for ephemeral init environments.
 //!
-//! Programs expect /dev/log to exist for logging. We provide this socket and
-//! write all messages to /run/syslog.log. This file serves as the source of
-//! truth for daemon synchronization - wait_for_marker() reads from it to detect
-//! when daemons are ready. File-based approach works regardless of log level.
+//! Programs expect /dev/log to exist for logging. We provide this socket. Its
+//! messages are written to /run/syslog.log. After the handoff appends stop at
+//! `MAX_LOG_SIZE`. This file serves as the source of truth for daemon
+//! synchronization - wait_for_marker() reads from it to detect when daemons
+//! are ready. File-based approach works regardless of log level.
 
 use log::debug;
 use nix::poll::{PollFd, PollFlags, PollTimeout};
@@ -25,12 +26,15 @@ use std::time::{Duration, Instant};
 /// no need for reset capability.
 static SYSLOG: OnceCell<UnixDatagram> = OnceCell::new();
 
-/// Global log file for syslog messages - ALWAYS written for synchronization.
+/// Global log file for daemon synchronization and bounded post-startup diagnostics.
 /// Mutex protects concurrent writes from multiple poll() calls.
 static LOGFILE: OnceCell<Mutex<File>> = OnceCell::new();
 
 /// Bound socket-error retry delays so callers can recheck deadlines and daemon health.
 pub const MAX_POLL_WAIT: Duration = Duration::from_millis(500);
+
+// /run uses guest RAM; daemon readiness checks have finished after handoff.
+const MAX_LOG_SIZE: u64 = 16 * 1024 * 1024;
 
 const DEV_LOG: &str = "/dev/log";
 const SYSLOG_FILE: &str = "/run/syslog.log";
@@ -107,10 +111,25 @@ fn receive(sock: io::Result<&UnixDatagram>, timeout: Duration) -> io::Result<Opt
         .inspect_err(|_| std::thread::sleep(deadline.saturating_duration_since(Instant::now())))
 }
 
-fn append(file: &Mutex<File>, msg: &str) -> io::Result<()> {
+/// Append `msg` as one line. Once the file has reached `limit` nothing more is
+/// written, and the write that reaches it is followed by a line saying so, so
+/// that a reader can tell a capped log from a quiet one.
+fn append(file: &Mutex<File>, msg: &str, limit: Option<u64>) -> io::Result<()> {
     debug!("{msg}");
     let mut file = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let reached = |file: &File| -> io::Result<bool> {
+        limit.map_or(Ok(false), |limit| Ok(file.metadata()?.len() >= limit))
+    };
+    if reached(&file)? {
+        return Ok(());
+    }
     writeln!(file, "{msg}")?;
+    if reached(&file)? {
+        writeln!(
+            file,
+            "nvrc: syslog file size limit reached, dropping further messages"
+        )?;
+    }
     file.flush()
 }
 
@@ -118,7 +137,7 @@ fn append(file: &Mutex<File>, msg: &str) -> io::Result<()> {
 pub fn poll() {
     use crate::macros::ResultExt;
     receive(socket(), Duration::ZERO)
-        .and_then(|msg| msg.map_or(Ok(()), |msg| append(logfile()?, &msg)))
+        .and_then(|msg| msg.map_or(Ok(()), |msg| append(logfile()?, &msg, None)))
         .or_panic("syslog poll");
 }
 
@@ -126,7 +145,7 @@ pub fn poll() {
 /// ignored, and a broken socket is slept on, so callers never busy-loop.
 pub fn try_poll_for(timeout: Duration) {
     if let Ok(Some(msg)) = receive(socket(), timeout) {
-        let _ = logfile().and_then(|file| append(file, &msg));
+        let _ = logfile().and_then(|file| append(file, &msg, None));
     }
 }
 
@@ -148,10 +167,9 @@ fn drain_into(sock: &UnixDatagram, file: Option<&Mutex<File>>, timeout: Option<D
             },
             None => MAX_POLL_WAIT,
         };
-        // The step is the only bound on how fast daemons grow /run/syslog.log.
         std::thread::sleep(wait);
         if let (Ok(Some(msg)), Some(file)) = (receive(Ok(sock), Duration::ZERO), file) {
-            let _ = append(file, &msg);
+            let _ = append(file, &msg, Some(MAX_LOG_SIZE));
         }
     }
 }
@@ -442,6 +460,53 @@ mod tests {
         assert_eq!(std::fs::read_to_string(log_path).unwrap(), "fabric event\n");
     }
 
+    #[test]
+    #[cfg_attr(miri, ignore = "Unix socket syscalls cannot be emulated")]
+    fn test_drain_into_stops_appending_at_log_cap() {
+        let (tmp, path, sock) = server();
+        let (_log_path, logfile) = log_file(&tmp);
+        logfile.lock().unwrap().set_len(MAX_LOG_SIZE).unwrap();
+        send(&path, b"<6>fabric event");
+
+        drain_into(&sock, Some(&logfile), Some(Duration::from_millis(100)));
+
+        assert_eq!(poll_socket(&sock, NO_WAIT).unwrap(), None);
+        assert_eq!(
+            logfile.lock().unwrap().metadata().unwrap().len(),
+            MAX_LOG_SIZE
+        );
+    }
+
+    #[test]
+    fn test_append_stops_after_the_limit_without_gaps() {
+        let tmp = TempDir::new().unwrap();
+        let (path, logfile) = log_file(&tmp);
+
+        for msg in ["abc", "defgh", "a long dropped message", "xyz"] {
+            append(&logfile, msg, Some(8)).unwrap();
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "abc\ndefgh\nnvrc: syslog file size limit reached, dropping further messages\n"
+        );
+    }
+
+    #[test]
+    fn test_append_preserves_startup_markers_above_log_cap() {
+        let tmp = TempDir::new().unwrap();
+        let (_path, logfile) = log_file(&tmp);
+        logfile.lock().unwrap().set_len(MAX_LOG_SIZE).unwrap();
+        let marker = "Fabric Manager ready";
+
+        append(&logfile, marker, None).unwrap();
+
+        assert_eq!(
+            logfile.lock().unwrap().metadata().unwrap().len(),
+            MAX_LOG_SIZE + marker.len() as u64 + 1
+        );
+    }
+
     // Serialized with the kmsg test that removes and recreates the same file.
     #[test]
     #[cfg_attr(
@@ -458,7 +523,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let marker = format!("<test> append smoke {nonce}");
-        append(logfile().unwrap(), &marker).unwrap();
+        append(logfile().unwrap(), &marker, None).unwrap();
         let content = std::fs::read_to_string(SYSLOG_FILE).unwrap();
         assert!(content.contains(&marker));
     }
