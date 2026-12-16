@@ -126,7 +126,8 @@ The main trust boundaries are:
   timeout that ends in power off; the other daemons get a single exit-status
   check right after spawning, so only a non-zero exit seen at that moment
   aborts boot. The daemons are trusted code, and their syslog output keeps
-  being forwarded after handoff at a fixed drain rate.
+  being forwarded after handoff at a fixed drain rate, until
+  `/run/syslog.log` reaches 16 MiB.
 - **kata-agent handoff.** After handoff, kata-agent is the guest control
   plane and handles untrusted container images and network input. The state
   NVRC leaves behind, with module loading disabled and the OOM score of
@@ -181,11 +182,11 @@ The main trust boundaries are:
    right after spawning; a later exit or hang is not detected by NVRC and is
    left to the workload and the host to notice. After handoff the syslog
    child keeps appending accepted messages to `/run/syslog.log` at a fixed
-   drain rate for the guest lifetime, so a flooding daemon grows that tmpfs
-   file slowly rather than hitting a timeout; a size cap on the file is
-   planned hardening. Defects that let daemon output influence anything other
-   than readiness are in scope. Vulnerabilities in the daemons themselves are
-   reported to PSIRT as their own products.
+   drain rate for the guest lifetime, and appends to it stop at 16 MiB,
+   so a flooding daemon cannot fill the tmpfs. Messages past the cap are
+   dropped after a single line noting it. Defects that let daemon output
+   influence anything other than readiness are in scope. Vulnerabilities in
+   the daemons themselves are reported to PSIRT as their own products.
 
 5. **Lockdown bypass.** A path to load kernel modules after lockdown, make
    the root filesystem writable, or turn the retained syslog child into more
