@@ -125,9 +125,9 @@ The main trust boundaries are:
   syslog messages forwarded into `/run/syslog.log`, waited for under a
   timeout that ends in power off; the other daemons get a single exit-status
   check right after spawning, so only a non-zero exit seen at that moment
-  aborts boot. The daemons are trusted code, and their syslog output keeps
-  being forwarded after handoff at a fixed drain rate, until
-  `/run/syslog.log` reaches 16 MiB.
+  aborts boot. The daemons are trusted code. After handoff the syslog child
+  keeps reading `/dev/log` without a rate limit, and stops appending to
+  `/run/syslog.log` once the file reaches 16 MiB.
 - **kata-agent handoff.** After handoff, kata-agent is the guest control
   plane and handles untrusted container images and network input. The state
   NVRC leaves behind, with module loading disabled and the OOM score of
@@ -181,8 +181,8 @@ The main trust boundaries are:
    accepted. NVLSM, nv-hostengine and dcgm-exporter get one exit-status check
    right after spawning; a later exit or hang is not detected by NVRC and is
    left to the workload and the host to notice. After handoff the syslog
-   child keeps appending accepted messages to `/run/syslog.log` at a fixed
-   drain rate for the guest lifetime, and appends to it stop at 16 MiB,
+   child reads `/dev/log` without a rate limit, so a daemon is never stalled
+   on a full socket queue, and appends to `/run/syslog.log` stop at 16 MiB,
    so a flooding daemon cannot fill the tmpfs. Messages past the cap are
    dropped after a single line noting it. Defects that let daemon output
    influence anything other than readiness are in scope. Vulnerabilities in
