@@ -2,7 +2,7 @@
 // Copyright (c) NVIDIA CORPORATION
 
 use ::NVRC::daemon::{FmFabric, FABRIC_MODE_FULL, FABRIC_MODE_SHARED};
-use ::NVRC::kata_agent::{self, SYSLOG_POLL_FOREVER as POLL_FOREVER};
+use ::NVRC::kata_agent;
 use ::NVRC::mode::{Fabric, Mode};
 use ::NVRC::nvrc::NVRC;
 use ::NVRC::toolkit::{nvidia_ctk_cdi, nvidia_ctk_imex_cdi};
@@ -101,5 +101,5 @@ fn main() {
     }
 
     lockdown::disable_modules_loading();
-    kata_agent::fork_agent(POLL_FOREVER);
+    kata_agent::fork_agent(None);
 }
