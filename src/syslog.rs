@@ -167,8 +167,7 @@ fn drain_into(sock: &UnixDatagram, file: Option<&Mutex<File>>, timeout: Option<D
             },
             None => MAX_POLL_WAIT,
         };
-        std::thread::sleep(wait);
-        if let (Ok(Some(msg)), Some(file)) = (receive(Ok(sock), Duration::ZERO), file) {
+        if let (Ok(Some(msg)), Some(file)) = (receive(Ok(sock), wait), file) {
             let _ = append(file, &msg, Some(MAX_LOG_SIZE));
         }
     }
@@ -447,28 +446,70 @@ mod tests {
         assert_waited(start, Duration::from_millis(100));
     }
 
+    // drain_into returns at the deadline with whatever is still queued, and
+    // these run next to the fork and exec tests, so leave room for a stall.
+    const BURST_DEADLINE: Duration = Duration::from_secs(1);
+
     #[test]
     #[cfg_attr(miri, ignore = "Unix socket syscalls cannot be emulated")]
-    fn test_drain_into_appends_to_log_file() {
+    fn test_drain_into_drains_burst() {
         let (tmp, path, sock) = server();
         let (log_path, logfile) = log_file(&tmp);
-        send(&path, b"<6>fabric event");
+        for _ in 0..8 {
+            send(&path, b"<6>fabric event");
+        }
 
-        drain_into(&sock, Some(&logfile), Some(Duration::from_millis(100)));
+        let start = Instant::now();
+        drain_into(&sock, Some(&logfile), Some(BURST_DEADLINE));
 
         assert_eq!(poll_socket(&sock, NO_WAIT).unwrap(), None);
-        assert_eq!(std::fs::read_to_string(log_path).unwrap(), "fabric event\n");
+        assert_eq!(
+            std::fs::read_to_string(log_path).unwrap().lines().count(),
+            8
+        );
+        assert_waited(start, BURST_DEADLINE);
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "Unix socket syscalls cannot be emulated")]
-    fn test_drain_into_stops_appending_at_log_cap() {
+    fn test_drain_into_drains_burst_without_log_file() {
+        let (_tmp, path, sock) = server();
+        for _ in 0..8 {
+            send(&path, b"<6>fabric event");
+        }
+
+        drain_into(&sock, None, Some(BURST_DEADLINE));
+
+        assert_eq!(poll_socket(&sock, NO_WAIT).unwrap(), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Unix socket syscalls cannot be emulated")]
+    fn test_drain_into_drains_burst_when_log_write_fails() {
+        let (_tmp, path, sock) = server();
+        let file = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let logfile = Mutex::new(file);
+        assert!(append(&logfile, "probe", None).is_err());
+        for _ in 0..8 {
+            send(&path, b"<6>fabric event");
+        }
+
+        drain_into(&sock, Some(&logfile), Some(BURST_DEADLINE));
+
+        assert_eq!(poll_socket(&sock, NO_WAIT).unwrap(), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Unix socket syscalls cannot be emulated")]
+    fn test_drain_into_drains_burst_after_log_cap() {
         let (tmp, path, sock) = server();
         let (_log_path, logfile) = log_file(&tmp);
         logfile.lock().unwrap().set_len(MAX_LOG_SIZE).unwrap();
-        send(&path, b"<6>fabric event");
+        for _ in 0..8 {
+            send(&path, b"<6>fabric event");
+        }
 
-        drain_into(&sock, Some(&logfile), Some(Duration::from_millis(100)));
+        drain_into(&sock, Some(&logfile), Some(BURST_DEADLINE));
 
         assert_eq!(poll_socket(&sock, NO_WAIT).unwrap(), None);
         assert_eq!(
