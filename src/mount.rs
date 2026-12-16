@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 /// Mount a filesystem. Errors if mount fails.
-fn mount(source: &str, target: &str, fstype: &str, flags: MsFlags, data: Option<&str>) {
+pub(crate) fn mount(source: &str, target: &str, fstype: &str, flags: MsFlags, data: Option<&str>) {
     nix::mount::mount(Some(source), target, Some(fstype), flags, data)
         .or_panic(format_args!("mount {source} on {target}"));
 }

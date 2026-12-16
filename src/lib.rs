@@ -24,6 +24,7 @@ pub mod mount;
 pub mod net;
 pub mod nic_cdi;
 pub mod nvrc;
+pub mod selinux;
 pub mod smi;
 pub mod syslog;
 pub mod toolkit;
